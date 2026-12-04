@@ -26,8 +26,12 @@ UIView *SGRGlassCapsuleInside(UIView *control, const void *key, CGSize size, BOO
 // Controls side by side on one glass capsule, as iOS 26 groups a bar's buttons, instead of a circle each: the capsule is
 // `height` tall, runs from the first control's leading edge to the last one's trailing edge with `pad` beyond each, and
 // sits in `host` (their common superview) behind all of them, under `key`. Controls with no size are left out; with
-// none it is hidden. Safe to call on every pass; nil on iOS 26.
+// none it is hidden. Safe to call on every pass.
 UIView *SGRGlassGroupPill(UIView *host, NSArray<UIView *> *controls, const void *key, CGFloat height, CGFloat pad);
+// The same material and menu transition for a caller that lays out its own holder.
+UIView *SGRGlassGroupPillInside(UIView *holder, NSArray<UIView *> *controls, const void *key, CGSize size);
+BOOL SGRGlassGroupMenuOpen(UIView *control);
+void SGRGlassGroupMenuTransition(UIView *source, BOOL opening, id<UIContextMenuInteractionAnimating> animator, BOOL animated);
 
 // The views from `view` up stop clipping, through the first one `isLast` answers YES for (to the window when it never
 // does): a capsule wider than its control, or the legacy glass's press, which grows past it, would be cut off.
@@ -92,6 +96,8 @@ UIView *SGRDarkenGlass(UIView *pane, const void *key, CGFloat radius, CGFloat al
 // at that list and leaves its rows alone. Also records the sheet in sgr_sheetChromeRoot (SGRRepaint.h), whose
 // hook keeps the fill clear when Spotify paints it back.
 UIView *SGRGlassSheetChrome(UIView *content);
+// Queue only: continuous compensation for the detent dimming transition.
+UIView *SGRGlassQueueSheetChrome(UIView *content);
 // The pane of the sheet `navigation` is presented in (its view's superview): a card at least 300pt wide with a gap
 // above it, never as tall as the screen. Nil for a navigation controller that is not in such a sheet.
 UIView *SGRSheetPaneOfNavigation(UINavigationController *navigation);
@@ -116,6 +122,9 @@ void SGRThickenSheetGlass(UIView *glass, CGFloat cornerRadius);
 // A black layer over the body SGRThickenSheetGlass gives a pane, for menus whose white text the light body
 // leaves too little contrast to read. Call it after SGRThickenSheetGlass.
 void SGRDimSheetGlass(UIView *glass, CGFloat alpha);
+void SGRDimSheetGlassTint(UIView *glass, UIColor *color);
+void SGRStyleLegacyDropdownGlass(UIView *glass, CGFloat cornerRadius, CGFloat compact);
+void SGRSoftenLegacyDropdownRim(UIView *glass);
 // A pane over the whole of `host` with that body (SGRThickenSheetGlass), dark, its corners `radius`, made once under
 // `key` and kept to the host's size: a card of Spotify's on glass (a dialog, a popup, a menu). The caller dims it.
 UIView *SGRGlassPaneIn(UIView *host, const void *key, CGFloat radius);
@@ -144,3 +153,5 @@ BOOL SGRIsSheetCard(UIView *view);
 // and whether `view` is such a card.
 CGColorRef SGRSheetCardFill(void);
 BOOL SGRIsSwiftUICard(UIView *view);
+
+void SGRGlassPickerSearch(UIView *search, const void *fieldKey, const void *cancelKey);

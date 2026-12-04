@@ -26,6 +26,7 @@
 // gives no name, and on the Settings root a hidden pair), so those controls are kept out of sight: the bar takes no touches,
 // and one shown in it could not be tapped.
 #import "Core/SGCore.h"
+#import "Settings/SGPage.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Pages.h"
 
@@ -273,6 +274,19 @@ static void glassTitle(UIView *title) {
             if (!label && [inner isKindOfClass:UILabel.class]) label = (UILabel *)inner;
         }
     }
+    // A one-to-one Campfire chat can carry only a facepile and an empty
+    // Encore label. Treat it as titleless: otherwise the picture fallback
+    // wraps the facepile in an empty capsule. Group chats with a real name
+    // retain their title capsule.
+    __block BOOL chatFaceTitle = NO, chatHasName = NO;
+    SGForEachView(title, ^(UIView *v) {
+        if ([v.accessibilityIdentifier isEqualToString:@"Components.UI.UserFaceButton"]) chatFaceTitle = YES;
+        if ([v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length > 0) chatHasName = YES;
+    });
+    if (chatFaceTitle && !chatHasName) {
+        dropTitleGlass(title);
+        return;
+    }
     CGFloat content;
     if (label) {
         if (!label.text.length) return;
@@ -312,6 +326,16 @@ static void pinTrailing(UIView *view, UIView *more, UIView *extra) {
         moreGlyph = [UIImage systemImageNamed:@"ellipsis"];
         closeGlyph = [UIImage systemImageNamed:@"xmark"];
     }
+    // UIButtonBarStackView's subview order is not a semantic order. SongDNA
+    // can expose Close before Share there, even though Share is the inner
+    // control and Close sits at the corner. Keep the X bound to Close by
+    // identifying Share from its own control instead of assuming which
+    // subview UIKit put first.
+    if (extra && !isShare(more) && isShare(extra)) {
+        UIView *close = more;
+        more = extra;
+        extra = close;
+    }
     BOOL share = more && isShare(more);
     conceal(more);
     if (extra) {
@@ -332,9 +356,20 @@ static void pinTrailing(UIView *view, UIView *more, UIView *extra) {
 // the scroll edge one), is above the page, so it covered the pinned Back: Settings scrolled showed a grey band with no
 // Back in it. Taking the background off left the list's text under the status bar with nothing over it, so it keeps
 // its blur with a hole the shape of Back cut in it, by a mask, which UIKit does not touch.
-static void punchBack(UINavigationBar *bar, UIView *back) {
+static void punchBack(UINavigationBar *bar, UIView *back, BOOL clearEntireBackground) {
     UIView *background = SGRChildNamed(bar, @"_UIBarBackground");
     if (!background || !back.window) return;
+    // Floating bars clear the entire UIKit background while their page owns the bar.
+    // Track the full mask with the same ownership as the ordinary Back hole,
+    // so a subsequent dressed Spotify page restores its normal background.
+    BOOL owned = objc_getAssociatedObject(bar, &kBarBackgroundKey) == background;
+    if (clearEntireBackground) {
+        if (background.layer.mask && !owned) return;
+        if (![background.layer.mask isMemberOfClass:CALayer.class]) background.layer.mask = [CALayer layer];
+        objc_setAssociatedObject(bar, &kBarBackgroundKey, background, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if (owned && [background.layer.mask isMemberOfClass:CALayer.class]) background.layer.mask = nil;
     CAShapeLayer *mask = [background.layer.mask isKindOfClass:CAShapeLayer.class] ? (CAShapeLayer *)background.layer.mask : nil;
     if (background.layer.mask && !mask) return;
     if (!mask) {
@@ -353,7 +388,7 @@ static void punchBack(UINavigationBar *bar, UIView *back) {
     [CATransaction commit];
 }
 
-void SGRDressBarPage(UIViewController *page) {
+static void dressBarPage(UIViewController *page, BOOL clearBackground) {
     UIView *view = page.viewIfLoaded;
     UINavigationController *navigation = page.navigationController;
     if (!view.window || !navigation || !isOnScreen(page, navigation)) return;
@@ -378,13 +413,14 @@ void SGRDressBarPage(UIViewController *page) {
     // The bar is above the page and would take the touches meant for the buttons pinned to it.
     if (bar.userInteractionEnabled) bar.userInteractionEnabled = NO;
 
+    BOOL clearEntireBackground = clearBackground || (SGUseLegacyGlass() && [page isKindOfClass:SGPage.class]);
     UIView *back = SGRChildNamed(content, @"_UIButtonBarButton");
     UIView *item = back ? nil : leadingItemOf(content);
     conceal(back ?: item);
     if (item) {
         // An item the page set (a cross that dismisses it) does what the page made it do, which popping would not: the
         // glass circle mirrors and fires that button, as the pinned ⋯ does the page's own.
-        punchBack(bar, SGRPinnedBackOf(view, item));
+        punchBack(bar, SGRPinnedBackOf(view, item), clearEntireBackground);
     } else {
         SGRBackProxy *proxy = objc_getAssociatedObject(view, &kProxyKey);
         if (!proxy) {
@@ -392,7 +428,7 @@ void SGRDressBarPage(UIViewController *page) {
             objc_setAssociatedObject(view, &kProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         proxy.navigation = navigation;
-        punchBack(bar, SGRPinnedBackOf(view, proxy));
+        punchBack(bar, SGRPinnedBackOf(view, proxy), clearEntireBackground);
     }
 
     UIView *more = moreOf(content);
@@ -412,6 +448,14 @@ void SGRDressBarPage(UIViewController *page) {
         glassTitle(title);
         watchTitle(title);
     }
+}
+
+void SGRDressBarPage(UIViewController *page) {
+    dressBarPage(page, NO);
+}
+
+void SGRDressBarPageClearBackground(UIViewController *page) {
+    dressBarPage(page, YES);
 }
 
 void SGRDressBarPageBackOnly(UIViewController *page) {
@@ -525,4 +569,21 @@ void SGRDressBarPagesFound(SGRBarPageFind find, SGRBarStyle style) {
         watch.dressed = nil;
         SGRUndressBarPage(dressed);
     });
+}
+
+void SGRClearPageNavigationAppearance(UIViewController *page) {
+    UINavigationItem *item = page.navigationItem;
+    if (!item) return;
+    static char kInstalledKey;
+    NSArray *installed = objc_getAssociatedObject(item, &kInstalledKey);
+    if (installed && item.standardAppearance == installed[0] && item.scrollEdgeAppearance == installed[1] &&
+        item.compactAppearance == installed[2] && item.compactScrollEdgeAppearance == installed[3]) return;
+    UINavigationBarAppearance *clear = [page.navigationController.navigationBar.standardAppearance copy] ?: [UINavigationBarAppearance new];
+    [clear configureWithTransparentBackground];
+    item.standardAppearance = clear;
+    item.scrollEdgeAppearance = clear;
+    item.compactAppearance = clear;
+    item.compactScrollEdgeAppearance = clear;
+    objc_setAssociatedObject(item, &kInstalledKey, @[item.standardAppearance, item.scrollEdgeAppearance,
+        item.compactAppearance, item.compactScrollEdgeAppearance], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }

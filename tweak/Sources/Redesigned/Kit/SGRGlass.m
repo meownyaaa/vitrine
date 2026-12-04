@@ -133,11 +133,118 @@ UIView *SGRGlassCapsuleInside(UIView *control, const void *key, CGSize size, BOO
 
 // How far apart two controls may stand and still share a group's capsule.
 static const CGFloat kGroupGap = 16;
+static char kGlassGroupKey;
+
+@interface SGRGlassGroup : NSObject
+@property (nonatomic, weak) UIView *holder, *pane, *source;
+@property (nonatomic, strong) NSHashTable<UIView *> *controls;
+@property (nonatomic, strong) NSMapTable<UIView *, NSNumber *> *peerAlphas;
+@end
+
+@implementation SGRGlassGroup
+@end
+
+static SGRGlassGroup *glassGroupForSource(UIView *source) {
+    for (UIView *view = source; view; view = view.superview) {
+        SGRGlassGroup *group = objc_getAssociatedObject(view, &kGlassGroupKey);
+        if ([group.controls containsObject:view]) return group;
+    }
+    return nil;
+}
+
+UIView *SGRGlassGroupPillInside(UIView *holder, NSArray<UIView *> *controls, const void *key, CGSize size) {
+    if (!holder) return nil;
+    SGRGlassGroup *group = objc_getAssociatedObject(holder, &kGlassGroupKey);
+    if (group.source) return group.pane;
+    if (!group) {
+        group = [SGRGlassGroup new];
+        group.holder = holder;
+        group.controls = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(holder, &kGlassGroupKey, group, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    for (UIView *control in group.controls.allObjects) {
+        if (![controls containsObject:control] && objc_getAssociatedObject(control, &kGlassGroupKey) == group)
+            objc_setAssociatedObject(control, &kGlassGroupKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [group.controls removeAllObjects];
+    holder.hidden = !controls.count;
+    if (!controls.count) return nil;
+
+    UIView *pane = SGRGlassCapsuleInside(holder, key, size, NO);
+    group.pane = pane;
+    for (UIView *control in controls) {
+        [group.controls addObject:control];
+        objc_setAssociatedObject(control, &kGlassGroupKey, group, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (SGUseLegacyGlass() && controls.count > 1) SGGlassInteractiveViaPeers(control, holder, pane, controls);
+    }
+    return pane;
+}
+
+BOOL SGRGlassGroupMenuOpen(UIView *control) {
+    return glassGroupForSource(control).source != nil;
+}
+
+static void animateGroupReturn(CALayer *layer, NSString *keyPath, CGFloat from, CGFloat to, BOOL additive) {
+    CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:keyPath];
+    animation.fromValue = @(from);
+    animation.toValue = @(to);
+    animation.additive = additive;
+    animation.duration = 0.25;
+    animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [layer addAnimation:animation forKey:[@"SGRGlassGroup." stringByAppendingString:keyPath]];
+}
+
+void SGRGlassGroupMenuTransition(UIView *source, BOOL opening, id<UIContextMenuInteractionAnimating> animator, BOOL animated) {
+    SGRGlassGroup *group = glassGroupForSource(source);
+    UIView *holder = group.holder;
+    UIView *pane = group.pane;
+    if (!pane || group.controls.count < 2 || (opening && source.window != holder.window)) return;
+    if (opening ? group.source != nil : group.source != source) return;
+    if (opening) {
+        group.source = source;
+        group.peerAlphas = [NSMapTable weakToStrongObjectsMapTable];
+        for (UIView *control in group.controls) {
+            if (control != source && control.alpha > 0 && !control.hidden)
+                [group.peerAlphas setObject:@(control.alpha) forKey:control];
+        }
+    } else {
+        group.source = nil;
+    }
+    NSMapTable<UIView *, NSNumber *> *alphas = group.peerAlphas;
+    if (!opening) group.peerAlphas = nil;
+    BOOL expands = !opening && (animator || animated) && !UIAccessibilityIsReduceMotionEnabled();
+    void (^changes)(void) = ^{
+        // Keep the material installed so the returning shape still samples its backdrop.
+        holder.layer.hidden = opening;
+        CGPoint origin = CGPointMake(CGRectGetMidX(source.bounds), CGRectGetMidY(source.bounds));
+        if (expands) {
+            CGFloat x = [source convertPoint:origin toView:holder].x;
+            CGFloat scale = MIN(1, CGRectGetWidth(source.bounds) / MAX(1, CGRectGetWidth(pane.bounds)));
+            animateGroupReturn(pane.layer, @"transform.scale.x", scale, 1, NO);
+            animateGroupReturn(pane.layer, @"position.x", x - pane.center.x, 0, YES);
+        }
+        for (UIView *peer in alphas) {
+            peer.alpha = opening ? 0 : [alphas objectForKey:peer].doubleValue;
+            if (expands) {
+                CGFloat x = [source convertPoint:origin toView:peer.superview].x;
+                animateGroupReturn(peer.layer, @"position.x", x - CGRectGetMidX(peer.frame), 0, YES);
+            }
+        }
+    };
+    if (animator) [animator addAnimations:changes];
+    else if (animated) {
+        [UIView animateWithDuration:opening ? 0.15 : 0.25 delay:0
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut
+                         animations:changes completion:nil];
+    } else changes();
+}
 
 UIView *SGRGlassGroupPill(UIView *host, NSArray<UIView *> *controls, const void *key, CGFloat height, CGFloat pad) {
-    if (@available(iOS 26.0, *)) return nil;
     if (!host || !key) return nil;
     UIView *holder = objc_getAssociatedObject(host, key);
+    SGRGlassGroup *group = objc_getAssociatedObject(holder, &kGlassGroupKey);
+    if (group.source) return group.pane;
+    if (!holder && !controls.count) return nil;
     if (!holder) {
         holder = [UIView new];
         holder.userInteractionEnabled = NO;
@@ -149,37 +256,33 @@ UIView *SGRGlassGroupPill(UIView *host, NSArray<UIView *> *controls, const void 
     // capsule took the avatar alone), trailing first; the capsule takes the run of them that stand side by side from
     // the trailing one, so a control standing apart (the Library's Recents, parked at the row's leading edge while it
     // is hidden) does not stretch it across the title.
-    NSMutableArray<NSValue *> *spans = [NSMutableArray array];
+    NSMutableArray<UIView *> *visible = [NSMutableArray array];
     for (UIView *control in controls) {
         if (control.bounds.size.width < 1 || control.hidden || control.alpha < 0.01) continue;
-        CGRect drawn = [control.superview convertRect:control.frame toView:host];
-        [spans addObject:[NSValue valueWithCGRect:CGRectMake(CGRectGetMinX(drawn), CGRectGetMidY(drawn), drawn.size.width, 0)]];
+        [visible addObject:control];
     }
-    [spans sortUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
-        CGFloat ax = CGRectGetMaxX(a.CGRectValue), bx = CGRectGetMaxX(b.CGRectValue);
+    [visible sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        CGFloat ax = CGRectGetMaxX(SGFrameIn(a, host)), bx = CGRectGetMaxX(SGFrameIn(b, host));
         return ax > bx ? NSOrderedAscending : ax < bx ? NSOrderedDescending : NSOrderedSame;
     }];
     CGFloat minX = CGFLOAT_MAX, maxX = -CGFLOAT_MAX, midY = 0;
-    NSUInteger counted = 0;
-    for (NSValue *value in spans) {
-        CGRect span = value.CGRectValue;
-        if (counted && minX - CGRectGetMaxX(span) > kGroupGap) break;
+    NSMutableArray<UIView *> *grouped = [NSMutableArray array];
+    for (UIView *control in visible) {
+        CGRect span = SGFrameIn(control, host);
+        if (grouped.count && minX - CGRectGetMaxX(span) > kGroupGap) break;
         minX = MIN(minX, CGRectGetMinX(span));
         maxX = MAX(maxX, CGRectGetMaxX(span));
-        midY += span.origin.y;
-        counted++;
+        midY += CGRectGetMidY(span);
+        [grouped addObject:control];
     }
-    if (!counted) {
-        holder.hidden = YES;
-        return nil;
-    }
-    midY /= counted;
+    if (!grouped.count) return SGRGlassGroupPillInside(holder, @[], key, CGSizeZero);
+    midY /= grouped.count;
     if (holder.superview != host) [host insertSubview:holder atIndex:0];
     else if (host.subviews.firstObject != holder) [host sendSubviewToBack:holder];
     holder.hidden = NO;
     CGRect frame = CGRectMake(round(minX - pad), round(midY - height / 2), round(maxX - minX + 2 * pad), height);
     if (!CGRectEqualToRect(holder.frame, frame)) holder.frame = frame;
-    return SGRGlassCapsuleInside(holder, key, frame.size, NO);
+    return SGRGlassGroupPillInside(holder, grouped, key, frame.size);
 }
 
 // The dimming SGRDarkenGlass puts inside a pane's content.
@@ -352,11 +455,7 @@ UIView *SGRGlassFilm(UIView *host, const void *key, UIView *glass, CGFloat radiu
     if (film.superview != host) [host insertSubview:film aboveSubview:glass];
     if (!CGRectEqualToRect(film.frame, glass.frame)) film.frame = glass.frame;
     if (film.layer.cornerRadius != radius) film.layer.cornerRadius = radius;
-    // The film covers its pane, and with it the pane's own highlight, so the film carries one.
-    if ([glass isKindOfClass:SGLegacyGlassView.class]) {
-        if (((SGLegacyGlassView *)glass).classic) SGLegacyGlassClassicSpecular(film.layer, film.bounds, radius);
-        else SGLegacyGlassSpecular(film.layer, film.bounds, radius);
-    }
+    SGLegacyGlassSetSpecularHidden(film.layer, YES);
     return film;
 }
 
@@ -501,17 +600,68 @@ void SGRThickenSheetGlass(UIView *glass, CGFloat cornerRadius) {
     if (rim.superview == host && host.subviews.lastObject != rim) [host bringSubviewToFront:rim];
 }
 
-void SGRDimSheetGlass(UIView *glass, CGFloat alpha) {
+void SGRDimSheetGlassTint(UIView *glass, UIColor *color) {
+    if (!glass) return;
     UIView *host = glassContent(glass);
     UIView *dim = bodyLayer(host, &kSheetDimKey);
-    UIColor *tint = SGRReduceTransparency() ? UIColor.blackColor : [UIColor colorWithWhite:0 alpha:alpha];
+    UIColor *tint = SGRReduceTransparency() ? UIColor.blackColor : color;
     if (![dim.backgroundColor isEqual:tint]) dim.backgroundColor = tint;
-    // Over the body, under the rim.
+    // Keep the fill above the material body but BELOW the continuous rim.
+    // A dark fill outside the pane would also dim its specular reflection.
     UIView *body = objc_getAssociatedObject(host, &kSheetBodyKey);
     if (dim.superview != host) [host addSubview:dim];
     if (body.superview == host) [host insertSubview:dim aboveSubview:body];
     UIView *rim = objc_getAssociatedObject(host, &kSheetRimKey);
     if (rim.superview == host) [host bringSubviewToFront:rim];
+}
+
+// A single material for every owned Legacy dropdown, including receded
+// parents, nested menus and the root's travelling lens. The live backdrop
+// supplies the local colour: no screen-specific album tint or opaque fill.
+void SGRStyleLegacyDropdownGlass(UIView *glass, CGFloat cornerRadius, CGFloat compact) {
+    if (![glass isKindOfClass:SGLegacyGlassView.class]) return;
+    SGLegacyGlassView *legacy = (SGLegacyGlassView *)glass;
+    compact = round(MAX(0, MIN(1, compact))*8.0)/8.0;
+    legacy.clear = YES;
+    // Keep every legacy dropdown as one soft sheet of glass rather than a
+    // dark flat slab. More blur and a brighter body also hide controls
+    // behind the root without turning the pane opaque.
+    legacy.blurRadius = 8.6 - 3.1*compact;
+    legacy.lensScale = 1.18;
+    SGRSoftenLegacyDropdownRim(glass);
+    UIView *host = glassContent(glass);
+    UIView *body = bodyLayer(host, &kSheetBodyKey);
+    BOOL solid = SGRReduceTransparency();
+    UIColor *bodyTint = solid ? SGRSolidGlassFill() :
+        [UIColor colorWithWhite:1 alpha:0.17 - 0.10*compact];
+    if (![body.backgroundColor isEqual:bodyTint]) body.backgroundColor = bodyTint;
+    if (host.subviews.firstObject != body) [host sendSubviewToBack:body];
+
+    // The common SGRDropdownPanel draws the visible outline above the
+    // backdrop. Keep this internal rim as a hidden ordering sentinel so
+    // the sheet dimming helper cannot stack a second outline.
+    UIView *rim = bodyLayer(host, &kSheetRimKey);
+    rim.alpha = 0;
+    rim.layer.borderWidth = 0;
+
+    UIColor *dimTint = [UIColor colorWithWhite:0.20 alpha:0.32 - 0.05*compact];
+    UIColor *effectiveDim = solid ? UIColor.blackColor : dimTint;
+    UIView *dim = objc_getAssociatedObject(host,&kSheetDimKey);
+    if (!dim || ![dim.backgroundColor isEqual:effectiveDim] ||
+        host.subviews.lastObject != rim)
+        SGRDimSheetGlassTint(glass,dimTint);
+    else if (!CGRectEqualToRect(dim.frame,host.bounds)) dim.frame = host.bounds;
+}
+
+void SGRSoftenLegacyDropdownRim(UIView *glass) {
+    if (!SGBelowiOS26() || ![glass isKindOfClass:SGLegacyGlassView.class]) return;
+    SGLegacyGlassView *legacy = (SGLegacyGlassView *)glass;
+    legacy.rimless = YES;
+    SGLegacyGlassSetSpecularHidden(legacy.layer, YES);
+}
+
+void SGRDimSheetGlass(UIView *glass, CGFloat alpha) {
+    SGRDimSheetGlassTint(glass, [UIColor colorWithWhite:0 alpha:alpha]);
 }
 
 UIView *SGRGlassPaneIn(UIView *host, const void *key, CGFloat radius) {
@@ -543,7 +693,7 @@ CGFloat SGRSheetCornerRadius(void) {
 
 // The pane, the corners and the stripped grey of one sheet view `v`: what SGRGlassSheetChrome does once it has
 // found the sheet by its identifier, and what a sheet with no such identifier (the share menu's) gets by name.
-static char kSheetChromeGlassKey, kSheetOriginalKey, kShadowHeldKey;
+static char kSheetChromeGlassKey, kSheetOriginalKey, kShadowHeldKey, kQueueSheetKey, kQueueDimFollowerKey;
 
 // UIKit's shadow round a presented sheet: the UIDropShadowView the pane sits in, a few plain views up.
 static UIView *dropShadowOf(UIView *v) {
@@ -569,14 +719,156 @@ BOOL SGRSheetShadowHeld(CALayer *layer) {
     return objc_getAssociatedObject(layer, &kShadowHeldKey) != nil;
 }
 
+// A detent animation may move the presentation-layer opacity and fill after
+// the controller's last layout. Reading the model alone races the backdrop.
+// Track only the active Queue's dimming film, without restyling the sheet or
+// installing a global observer. All other sheets retain their previous policy.
+static UIView *sheetDimmer(UIView *shadow) {
+    for (UIView *sibling in shadow.superview.subviews) {
+        if ([sibling.accessibilityIdentifier isEqualToString:@"Components.UI.SheetPresentation.Dimming"]) return sibling;
+    }
+    return nil;
+}
+
+@interface SGRQueueDimFollower : NSObject
+@property (nonatomic, weak) UIView *pane;
+@property (nonatomic, weak) UIView *glass;
+@property (nonatomic, strong) CADisplayLink *link;
+@property (nonatomic) CGFloat lastFilm;
+@property (nonatomic) CFTimeInterval lastMotion;
+@property (nonatomic, strong) NSHashTable<UIPanGestureRecognizer *> *pans;
+- (void)wake;
+- (void)watchPans;
+- (void)detach;
+@end
+
+@implementation SGRQueueDimFollower
+- (BOOL)isAttached {
+    return self.pane.window && self.glass.superview == self.pane &&
+        objc_getAssociatedObject(self.pane, &kQueueSheetKey) != nil;
+}
+
+- (void)applyDimmer:(CALayer *)dimmer {
+    UIView *glass = self.glass;
+    CALayer *drawn = dimmer.presentationLayer ?: dimmer;
+    CGColorRef fill = drawn.backgroundColor;
+    CGFloat external = drawn && !drawn.hidden && fill ? CGColorGetAlpha(fill) * drawn.opacity : 0;
+    external = MAX(0, MIN(1, external));
+    CGFloat film = external >= kUndimmedSheetDim ? 0 :
+        (kUndimmedSheetDim - external) / (1 - external);
+    // Quantization avoids writing an identical tint every frame at rest.
+    if (fabs(film - self.lastFilm) < 0.002 && objc_getAssociatedObject(glassContent(glass), &kSheetDimKey)) return;
+    self.lastFilm = film;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [UIView performWithoutAnimation:^{ SGRDimSheetGlass(glass, film); }];
+    UIView *dim = objc_getAssociatedObject(glassContent(glass), &kSheetDimKey);
+    dim.accessibilityIdentifier = @"Vitrine.Queue.DimmingFilm";
+    [CATransaction commit];
+}
+- (void)stop {
+    [self.link invalidate];
+    self.link = nil;
+}
+
+- (void)tick:(CADisplayLink *)link {
+    if (![self isAttached]) {
+        [self detach];
+        return;
+    }
+    if (SGRReduceTransparency()) {
+        SGRDimSheetGlass(self.glass, 1);
+        self.lastFilm = -1;
+        [self stop];
+        return;
+    }
+    CALayer *dimmer = sheetDimmer(dropShadowOf(self.pane)).layer;
+    [self applyDimmer:dimmer];
+    for (UIPanGestureRecognizer *pan in self.pans) {
+        if (pan.state == UIGestureRecognizerStateBegan || pan.state == UIGestureRecognizerStateChanged)
+            return;
+    }
+
+    CALayer *paneLayer = self.pane.layer;
+    CALayer *drawnPane = paneLayer.presentationLayer;
+    CALayer *drawnDimmer = dimmer.presentationLayer;
+    CGColorRef drawnFill = drawnDimmer.backgroundColor, modelFill = dimmer.backgroundColor;
+    CGFloat drawnAlpha = drawnFill ? CGColorGetAlpha(drawnFill) : 0;
+    CGFloat modelAlpha = modelFill ? CGColorGetAlpha(modelFill) : 0;
+    CGRect drawnFrame = drawnPane.frame, frame = paneLayer.frame;
+    BOOL paneMoving = drawnPane && (fabs(CGRectGetMinY(drawnFrame) - CGRectGetMinY(frame)) > 0.25 ||
+        fabs(CGRectGetHeight(drawnFrame) - CGRectGetHeight(frame)) > 0.25);
+    BOOL moving = paneMoving ||
+        (drawnDimmer && (fabs(drawnDimmer.opacity - dimmer.opacity) > 0.002 ||
+            fabs(drawnAlpha - modelAlpha) > 0.002));
+    CFTimeInterval now = CACurrentMediaTime();
+    if (moving) self.lastMotion = now;
+    // Allow the animation transaction or the drag's settling animation to begin.
+    if (now - self.lastMotion >= 0.10) [self stop];
+}
+
+- (void)wake {
+    if (![self isAttached]) return;
+    if (SGRReduceTransparency()) {
+        SGRDimSheetGlass(self.glass, 1);
+        self.lastFilm = -1;
+        [self stop];
+        return;
+    }
+    self.lastMotion = CACurrentMediaTime();
+    [self applyDimmer:sheetDimmer(dropShadowOf(self.pane)).layer];
+    if (self.link) return;
+    self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    [self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+- (void)panChanged:(UIPanGestureRecognizer *)pan {
+    [self wake];
+}
+
+- (void)watchPans {
+    if (!self.pans) self.pans = [NSHashTable weakObjectsHashTable];
+    for (UIView *view = self.pane; view && view != view.window; view = view.superview) {
+        for (UIGestureRecognizer *gesture in view.gestureRecognizers) {
+            if (![gesture isKindOfClass:UIPanGestureRecognizer.class]) continue;
+            UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gesture;
+            if ([self.pans containsObject:pan]) continue;
+            [pan addTarget:self action:@selector(panChanged:)];
+            [self.pans addObject:pan];
+        }
+    }
+}
+
+- (void)detach {
+    [self stop];
+    for (UIPanGestureRecognizer *pan in self.pans) [pan removeTarget:self action:@selector(panChanged:)];
+    [self.pans removeAllObjects];
+}
+@end
+
 static void fitSheetSurroundings(UIView *v, UIView *glass) {
     UIView *shadow = dropShadowOf(v);
     if (shadow && !SGRSheetShadowHeld(shadow.layer)) objc_setAssociatedObject(shadow.layer, &kShadowHeldKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (shadow.layer.shadowOpacity > 0) shadow.layer.shadowOpacity = 0;
-    UIView *dimming = nil;
-    for (UIView *sibling in shadow.superview.subviews) {
-        if ([sibling.accessibilityIdentifier isEqualToString:@"Components.UI.SheetPresentation.Dimming"]) dimming = sibling;
+    if (objc_getAssociatedObject(v, &kQueueSheetKey)) {
+        SGRQueueDimFollower *follower = objc_getAssociatedObject(v, &kQueueDimFollowerKey);
+        if (!follower) {
+            follower = [SGRQueueDimFollower new];
+            follower.pane = v;
+            follower.lastFilm = -1;
+            SGRWatchLayout(v, ^(UIView *pane) {
+                SGRQueueDimFollower *current = objc_getAssociatedObject(pane, &kQueueDimFollowerKey);
+                [current watchPans];
+                [current wake];
+            });
+            objc_setAssociatedObject(v, &kQueueDimFollowerKey, follower, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        follower.glass = glass;
+        [follower watchPans];
+        [follower wake];
+        return;
     }
+    UIView *dimming = sheetDimmer(shadow);
     if (!dimming || SGRReduceTransparency()) return;
     CGColorRef fill = dimming.layer.backgroundColor;
     BOOL undimmed = !fill || CGColorGetAlpha(fill) < 0.05;
@@ -618,10 +910,32 @@ UIView *SGRSheetPaneOf(UIView *view) {
     return nil;
 }
 
+// Create is a floating 288pt card inside a taller sheet whose last 83pt
+// forwards taps through to the legacy tab bar. Once its page is present,
+// do not put generic bottom-sheet glass back across that transparent strip.
+static BOOL sheetContainsCreateMenu(UIView *view, NSUInteger depth) {
+    if (!view || depth > 12) return NO;
+    if ([view.accessibilityIdentifier isEqualToString:@"CreateMenu"]) return YES;
+    for (UIView *sub in view.subviews) {
+        if (sheetContainsCreateMenu(sub, depth + 1)) return YES;
+    }
+    return NO;
+}
+
 UIView *SGRGlassSheetChrome(UIView *content) {
     if (@available(iOS 26.0, *)) return nil;
     UIView *pane = SGRSheetPaneOf(content);
+    if (pane && sheetContainsCreateMenu(pane, 0)) return nil;
     return pane ? chromeSheetView(pane) : nil;
+}
+
+UIView *SGRGlassQueueSheetChrome(UIView *content) {
+    if (@available(iOS 26.0, *)) return nil;
+    UIView *pane = SGRSheetPaneOf(content);
+    if (!pane) return nil;
+    if (SGUseLegacyGlass() && !objc_getAssociatedObject(pane, &kQueueSheetKey))
+        objc_setAssociatedObject(pane, &kQueueSheetKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return SGRGlassSheetChrome(content);
 }
 
 UIView *SGRGlassSheetView(UIView *sheet) {
@@ -631,6 +945,11 @@ UIView *SGRGlassSheetView(UIView *sheet) {
 
 void SGRRemoveSheetGlass(UIView *sheet) {
     if (!sheet) return;
+    SGRQueueDimFollower *follower = objc_getAssociatedObject(sheet, &kQueueDimFollowerKey);
+    [follower detach];
+    objc_setAssociatedObject(sheet, &kQueueDimFollowerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (objc_getAssociatedObject(sheet, &kQueueSheetKey))
+        objc_setAssociatedObject(sheet, &kQueueSheetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIView *glass = objc_getAssociatedObject(sheet, &kSheetChromeGlassKey);
     NSDictionary *original = objc_getAssociatedObject(sheet, &kSheetOriginalKey);
     if (!glass && !original) return;
@@ -668,7 +987,10 @@ UIView *SGRGlassTitleCapsule(UIView *holder, const void *key, CGFloat content, C
     if (!holder || content < 1) return nil;
     CGFloat width = MIN(MAX(content + 2 * SGRTitlePadding, SGRGlassCircleSize), room);
     if (isLast) SGRUnclipUpTo(holder, isLast);
-    return SGRGlassCapsuleInside(holder, key, CGSizeMake(width, SGRGlassCircleSize), NO);
+    static char kTitleDimKey;
+    UIView *pane = SGRGlassCapsuleInside(holder, key, CGSizeMake(width, SGRGlassCircleSize), NO);
+    SGRDarkenGlass(pane, &kTitleDimKey, SGRGlassCircleSize / 2, SGRBarDim);
+    return pane;
 }
 
 #pragma mark - a sheet's pane
@@ -678,4 +1000,25 @@ UIView *SGRSheetPaneOfNavigation(UINavigationController *navigation) {
     if (!navigation || !pane || pane.bounds.size.width < 300) return nil;
     if (pane.bounds.size.height >= UIScreen.mainScreen.bounds.size.height - 1) return nil;
     return pane;
+}
+
+void SGRGlassPickerSearch(UIView *search, const void *fieldKey, const void *cancelKey) {
+    if (!search.window) return;
+    UIView *field = SGFindRemembered(search, fieldKey, ^BOOL(UIView *view) {
+        return [view isKindOfClass:UITextField.class];
+    });
+    if (field.bounds.size.width >= 30) {
+        SGRGlassFillBox(field, fieldKey, YES);
+        if (field.backgroundColor && field.backgroundColor != UIColor.clearColor)
+            field.backgroundColor = UIColor.clearColor;
+        SGRHoldClear(field);
+    }
+    UIView *cancel = SGFindRemembered(search, cancelKey, ^BOOL(UIView *view) {
+        return [view.accessibilityIdentifier isEqualToString:@"Encore.Button.Tertiary"] &&
+               [view.accessibilityLabel isEqualToString:@"Cancel"] && !view.hidden && view.bounds.size.width > 1;
+    });
+    if (cancel) {
+        SGRUnclipUpTo(cancel, ^BOOL(UIView *view) { return view == search; });
+        SGRGlassFlatBox(cancel, cancelKey, YES);
+    }
 }

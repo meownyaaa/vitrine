@@ -51,6 +51,7 @@ BOOL SGRLegacyTabBarOn(void);
 // to them where SGRLegacyTabBarOn() says that bar is the one in place. SGRLegacyApplyTabBarMinimized makes the change
 // at once; SGRSetTabBarMinimized decides when it is made, for both bars.
 BOOL SGRLegacyTabBarMinimized(void);
+BOOL SGRLegacyNowPlayingHeld(void);
 void SGRLegacyApplyTabBarMinimized(BOOL minimized, BOOL animated);
 CGRect SGRLegacyTabBarInlineSlot(UIView *host, CGFloat height);
 
@@ -92,8 +93,12 @@ CGRect SGRTabBarGlassRow(UIView *host);
 
 // A tab's glyph as the glass bar draws it, white, filled when `active` (TabBar.x), for the Tab bar page.
 UIImage *SGRNavbarGlyph(NSDictionary *entry, BOOL active);
+// Render a source directly, without changing its on-screen active state.
+UIImage *SGRNavbarSourceGlyph(UIView *source, BOOL active);
 // Lets a laid out bar's titles shrink a little before UIKit cuts them short (TabBar.x), for the page's preview too.
 void SGRShrinkTabTitles(UIView *bar);
 
 UIViewController *SGRNavbarSettingsPage(void);   // the tab editor, in Mod Settings
 UIViewController *SGRNavbarEditorPage(void);     // the tab editor alone, for the welcome tour
+
+NSArray<NSString *> *SGRNavbarSearchTerms(void);

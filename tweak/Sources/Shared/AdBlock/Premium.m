@@ -370,6 +370,13 @@ static const SGRule rules[] = {
     // Smart shuffle stays on in a Jam, as on Premium.
     {"ios-system-smartshuffle", "allow_smart_shuffle_in_jams", SGRuleForce, YES, NULL},
     {"core-player", "disable_smart_shuffle_when_in_jam", SGRuleForce, NO, NULL},
+    // Music videos: the core plays them without its Premium check, and the player draws Switch to video. A Free
+    // account's config leaves all five out, and the chip needs both halves (tried on 9.1.78 and 9.2.4).
+    {"core-player", "enable_music_video_playback", SGRuleForce, YES, NULL},
+    {"core-player", "enable_music_video_with_mft_improvements", SGRuleForce, YES, NULL},
+    {"core-restrictions", "enable_music_video_premium_check", SGRuleForce, NO, NULL},
+    {"ios-feature-nowplaying", "floating_music_videos_unit_enabled", SGRuleForce, YES, NULL},
+    {"ios-musicvideos-relatedvideopage-impl", "npv_music_video_enabled", SGRuleForce, YES, NULL},
 };
 static const size_t ruleCount = sizeof(rules) / sizeof(rules[0]);
 // The rules' scope and name as NSStrings, made once: every rule is tried against every entry of a config.
@@ -500,4 +507,55 @@ NSData *SGPatchCustomize(NSData *body) {
 
 NSData *SGPatchBootstrap(NSData *body) {
     return SGPBEdit(body, @[@2, @1, @1, @1], ^NSData *(NSData *ucs) { return patchUcs(ucs); });
+}
+
+// 9.2+: nebula/v1/configuration/attributes returns a bare AccountAttributesResponse,
+// not wrapped in a UCS envelope. Its wire layout is:
+//   AccountAttributesResponse { 1: repeated { 1: key (string), 2: AccountAttribute { 2: bool, 4: string } } }
+// That is exactly what patchAttributes() already handles (it is also field 3 of UcsResponse,
+// unpacked the same way). We parse it, apply the same forced/stripped tables and re-serialize.
+NSData *SGPatchNebulaAttributes(NSData *body) {
+    NSMutableArray<SGPBField *> *fields = SGPBParse(body);
+    if (!fields) return nil;
+    // The repeated entries are field 1 in AccountAttributesResponse.
+    NSDictionary<NSString *, id> *forced = forcedAttributes();
+    NSMutableArray<SGPBField *> *out = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (SGPBField *field in fields) {
+        if (field.number != 1 || field.wire != 2) {
+            [out addObject:field];
+            continue;
+        }
+        // Each field-1 entry: { 1: key (string), 2: AccountAttribute { 2: bool, 4: string } }
+        NSString *key = SGPBText(SGPBFirst(SGPBParse(field.payload), 1));
+        if (!key || (!forced[key] && !stripped(key))) {
+            [out addObject:field];
+            continue;
+        }
+        if (!forced[key]) continue;   // stripped, drop it
+        [seen addObject:key];
+        [out addObject:attributeEntry(key, forced[key])];
+    }
+    for (NSString *key in forced) {
+        if (![seen containsObject:key]) [out addObject:attributeEntry(key, forced[key])];
+    }
+    return SGPBSerialize(out);
+}
+
+// 9.2+: remote-config-resolver/v3/configuration returns a bare ResolveResponse,
+// not embedded in a UCS envelope.  Its layout:
+//   ResolveResponse { 1: ResolveConfiguration { 3: repeated AssignedValue { ... } } }
+// patchConfiguration() already handles the inner ResolveConfiguration blob.
+NSData *SGPatchRemoteConfiguration(NSData *body) {
+    NSMutableArray<SGPBField *> *fields = SGPBParse(body);
+    if (!fields) return nil;
+    // field 1 = ResolveConfiguration, field 3 inside it = repeated AssignedValue
+    NSData *result = SGPBEdit(body, @[@1], ^NSData *(NSData *resolveConfig) {
+        return patchConfiguration(resolveConfig);
+    });
+    if (!result) {
+        SGLog(@"remoteConfig: patchConfiguration returned nil, passed through");
+        return nil;
+    }
+    return result;
 }
