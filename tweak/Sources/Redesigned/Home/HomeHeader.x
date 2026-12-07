@@ -165,6 +165,25 @@ static BOOL chosen(UIControl *chip) {
     return solid;
 }
 
+// The Following feed (Music, then Following): new releases from followed artists, Spotify's own list and not a Home
+// to declutter (issue #222). Its chip is in the header of the page around `view`; read live, since the header's
+// hooks only install with the Home look on.
+static char kFollowingHeaderKey, kMusicChipKey, kFollowingChipKey;
+static BOOL chipChosen(UIView *header, NSString *identifier, const void *key) {
+    UIView *chip = SGRFindByIdentifier(header, identifier, key);
+    return [chip isKindOfClass:UIControl.class] && chosen((UIControl *)chip);
+}
+BOOL SGRHomeFollowingFeed(UIView *view) {
+    UIResponder *r = view;
+    while (r && !([r isKindOfClass:UIViewController.class] && SGClassNamed(r.class, @"FunkisViewController"))) r = r.nextResponder;
+    UIView *header = SGFindRemembered(((UIViewController *)r).view, &kFollowingHeaderKey, ^BOOL(UIView *v) {
+        return SGClassNamed(v.class, @"HomeHeaderElement");
+    });
+    // The Following chip is there only while Music is chosen; the Music chip always is, so neither lookup misses.
+    return chipChosen(header, @"home-feed-music-chip", &kMusicChipKey) &&
+           chipChosen(header, @"home-feed-music-following-chip", &kFollowingChipKey);
+}
+
 static NSString *nativeFilterSelection(NSArray<UIControl *> *available) {
     if (SGBelowiOS26() && SGUseLegacyGlass()) {
         __block NSString *painted = nil;
@@ -516,6 +535,8 @@ static CGFloat layoutPill(UIView *header, UIStackView *stack, UIView *face) {
 #pragma mark - the page's color
 
 static __weak SGRHomeTintView *sg_tintView;
+// The playing song's cover behind the title instead of the first card's (SGRKeyHomePlayingColour), read at launch; only with the Home look.
+static BOOL sg_followsPlayer;
 static char kFridayImageKey, kFridayColorKey, kMusicCardImageKey, kMusicCardColorKey;
 static char kHomeFridayCoverProbeKey;
 
@@ -528,7 +549,8 @@ static void paintTint(SGRHomeTintView *tint, BOOL animated) {
     // Its page tint follows the *presence of that banner*, not the calendar:
     // the revolving header rim is independently gated by isFriday().
     UIColor *liveMusic = (friday && musicFilterSelected()) ? selectedMusicAccent() : nil;
-    UIColor *top = liveMusic ?: (friday ?: (musicCard ?: (sg_pageTint ?: UIColor.blackColor)));
+    UIColor *playing = sg_followsPlayer ? SGRPlayingColour() : nil;
+    UIColor *top = liveMusic ?: (friday ?: (musicCard ?: (playing ?: (sg_pageTint ?: UIColor.blackColor))));
     // Keep the banner background contrast-safe for as long as Spotify keeps
     // New Music Friday on Music, including Saturday and later. No Friday
     // accent leaks onto Home or ordinary Music feeds without this banner.
@@ -1504,6 +1526,12 @@ static void scheduleHomeReflowForLoadedPage(UIView *loadedView) {
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
+    sg_followsPlayer = SGRHomeLook() && SGHidden(SGRKeyHomePlayingColour);
+    if (sg_followsPlayer) {
+        [NSNotificationCenter.defaultCenter addObserverForName:SGRPlayingColourDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            if (sg_tintView) paintTint(sg_tintView, YES);
+        }];
+    }
     SGRequireClasses(@[
         @"_TtC19Home_FunkisPageImpl20FunkisViewController",
         @"_TtC16Home_EvoPageImpl33EvoLoadableResourceViewController",

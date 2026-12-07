@@ -40,6 +40,8 @@
 #import "Headers/SPTEncoreIconView.h"
 #import "Player.h"
 #import "Shared/Navigation/TabIcons.h"
+#import "Shared/Navigation/Links.h"
+#import "Shared/Player/PlayerState.h"
 #import <AVFoundation/AVFoundation.h>
 #import <objc/message.h>
 
@@ -153,12 +155,22 @@ UIView *SGRPlayerEncoreGlyphIn(SGRGlyphButton *button, NSString *name) {
 
 #pragma mark - lyrics
 
+// The id of the podcast episode playing, nil for anything else. The Lyrics glyph opens its transcript instead:
+// Spotify's Read Along page (Transcript_ReadAlongImpl.ReadAlongViewController), the one the episode page's
+// Episode Transcript row pushes, at spotify:readalong:<id>.
+static NSString *playingEpisode(void) {
+    NSString *uri = SGURIString(SGPlayerState().track.URI), *prefix = @"spotify:episode:";
+    return [uri hasPrefix:prefix] && uri.length > prefix.length ? [uri substringFromIndex:prefix.length] : nil;
+}
+
 void SGRPlayerLyricsChanged(void) {
     SGRPlayerMotionLyricsChanged();
     SGRPlayerVisualiserUpdate();
     SGRGlyphButton *glyph = sg_lyricsGlyph;
     if (!glyph) return;
-    BOOL enabled = SGRPlayerLyricsAvailable() || SGRPlayerLyricsOpen(), open = SGRPlayerLyricsOpen();
+    BOOL episode = playingEpisode() != nil;
+    glyph.accessibilityLabel = glyph.largeContentTitle = episode ? @"Transcript" : @"Lyrics";
+    BOOL enabled = SGRPlayerLyricsAvailable() || SGRPlayerLyricsOpen() || episode, open = SGRPlayerLyricsOpen();
     BOOL wasOpen = [glyph.glyph.symbol isEqualToString:kLyricsSymbolOpen];
     if (glyph.enabled == enabled && wasOpen == open) return;
     // Lyrics turn up once the player has fetched them, well after the footer laid out: a fade, not a pop.
@@ -182,7 +194,13 @@ SGRGlyphButton *SGRPlayerLyricsGlyphIn(UIView *host) {
     if (!glyph) {
         glyph = [SGRGlyphButton buttonWithSymbol:kLyricsSymbol pointSize:kLyricsGlyphSize title:@"Lyrics"];
         glyph.glyph.tintColor = SGRSecondary();
-        glyph.onTap = ^{ SGRPlayerToggleLyrics(); };
+        glyph.onTap = ^{
+            NSString *episode = playingEpisode();
+            if (episode && !SGRPlayerLyricsOpen())
+                SGOpenSpotifyURI([NSURL URLWithString:[@"spotify:readalong:" stringByAppendingString:episode]]);
+            else SGRPlayerToggleLyrics();
+        };
+        SGRPlayerLyricsMenuWatch(glyph);
         objc_setAssociatedObject(host, &kLyricsGlyphKey, glyph, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (glyph.superview != host) [host addSubview:glyph];
@@ -702,7 +720,8 @@ void SGRPlayerLowerRow(UIView *row) {
     CGFloat middle = [stack convertPoint:row.center toView:player].y;
     CGFloat height = player.bounds.size.height;
     CGFloat target = height - MAX(window.safeAreaInsets.bottom + kRowAboveSafeArea, kRowMinBottom);
-    CGFloat move = MAX(0, round(target - middle));
+    // An iPad's player is a column that scrolls on to the cards: its row stays where Spotify puts it.
+    CGFloat move = row.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular ? 0 : MAX(0, round(target - middle));
     CGAffineTransform down = CGAffineTransformMakeTranslation(0, move);
     if (!CGAffineTransformEqualToTransform(row.transform, down)) row.transform = down;
 
@@ -839,6 +858,52 @@ static char kGlyphSeenKey;
     SGRPlayerVolumeSliderSet(self);
 }
 %end
+
+%hook _TtC18Connect_VolumeImpl17VolumeServiceImpl
+- (id)provideVolumeImpl {
+    id volume = %orig;
+    SGRPlayerConnectVolumeProvided(volume);
+    return volume;
+}
+%end
+
+%hook _TtC18Connect_VolumeImpl10VolumeImpl
+- (void)add:(id)observer {
+    %orig;
+    SGRPlayerConnectVolumeProvided(self);
+}
+%end
+
+%hook _TtC18Connect_VolumeImpl21AggregatorEventSource
+- (void)aggregator:(id)aggregator didUpdateActiveConnectEntity:(id)entity {
+    %orig;
+    SGRPlayerConnectEntityChanged(aggregator, entity);
+}
+%end
+
+%hook _TtC20Connect_VolumeUXImpl21VolumeUXPresenterImpl
+- (void)systemVolumeChangedTo:(double)volume {
+    if (SGRPlayerConnectVolumeActive()) return;
+    %orig;
+}
+%end
+
+%hook _TtC20Connect_VolumeUXImpl28SmartControlVolumeController
+- (void)systemVolumeChangedTo:(double)volume {
+    if (SGRPlayerConnectVolumeActive()) return;
+    %orig;
+}
+%end
+
+%end
+
+%group RemoteVolumePopup
+%hook _TtC20Connect_VolumeUXImpl27RemoteVolumePopupController
+- (void)remoteMediaSessionVolumeDidChangeToValue:(double)volume {
+    if (SGRPlayerConnectVolumeActive()) return;
+    %orig;
+}
+%end
 %end
 
 %group ConnectAggregator
@@ -846,6 +911,7 @@ static char kGlyphSeenKey;
 - (id)provideConnectAggregatorLegacyAPI {
     id aggregator = %orig;
     sg_connectAggregator = aggregator;
+    if (SGRPlayerVolumeOn()) SGRPlayerConnectAggregatorProvided(aggregator);
     return aggregator;
 }
 %end
@@ -854,7 +920,21 @@ static char kGlyphSeenKey;
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
-    if (SGRPlayerVolumeOn()) %init(VolumeSlider);
+    if (SGRPlayerVolumeOn()) {
+        %init(VolumeSlider);
+        if (NSClassFromString(@"_TtC20Connect_VolumeUXImpl27RemoteVolumePopupController")) {
+            %init(RemoteVolumePopup);
+        }
+        SGRPlayerConnectVolumeInit();
+        SGRequireClasses(@[
+            @"_TtC18Connect_VolumeImpl10VolumeImpl",
+            @"_TtC18Connect_VolumeImpl17VolumeServiceImpl",
+            @"_TtC18Connect_VolumeImpl21AggregatorEventSource",
+            @"_TtC20Connect_VolumeUXImpl21VolumeUXPresenterImpl",
+            @"_TtC20Connect_VolumeUXImpl28SmartControlVolumeController",
+            @"_TtC22Connect_AggregatorImpl24ConnectAggregatorService",
+        ]);
+    }
     if (NSClassFromString(@"_TtC22Connect_AggregatorImpl24ConnectAggregatorService")) %init(ConnectAggregator);
     SGRequireClasses(@[@"_TtC20NowPlaying_ModesImpl18FooterElementsUnit", @"SPTEncoreIconView"]);
 }
