@@ -11,6 +11,10 @@ on:
         description: "Name it as a TestFlight build"
         default: false
         type: boolean
+      pixie:
+        description: "Build in Pixie, the download manager (left out with a warning if this Spotify version can't take it)"
+        default: true
+        type: boolean
       release_notes:
         description: "Extra text for the release description"
         default: ""
@@ -47,9 +51,11 @@ jobs:
         with:
           xcode-version: latest-stable
 
+      # pinned with upstream's build-ipa.yml; bump it when they do
       - uses: actions/checkout@v5
         with:
           repository: theos/theos
+          ref: cdc3404953920f96877a4701ed083f64616d7d4c
           path: theos
           submodules: recursive
 
@@ -146,8 +152,19 @@ jobs:
             echo "PATCHED_IPA=${OUT%.ipa}-patched.ipa"
           } >> "$GITHUB_ENV"
 
+      # pixie needs a target profile or a tested code shape for this spotify; without one the build goes on without it
       - name: Build
-        run: ./scripts/pipeline.sh ipa/spotify.ipa --no-flex -o "$OUT_IPA"
+        env:
+          PIXIE: ${{ inputs.pixie }}
+        run: |
+          if [ "$PIXIE" = "true" ]; then
+            if ./scripts/pipeline.sh ipa/spotify.ipa --no-flex --pixie -o "$OUT_IPA"; then
+              echo "PIXIE_BUILT=1" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "::warning::Pixie couldn't be built in for Spotify $SPOTIFY_VERSION, building without it"
+          fi
+          ./scripts/pipeline.sh ipa/spotify.ipa --no-flex -o "$OUT_IPA"
 
       # some IPAs ship with MinimumOSVersion 18.0; 16.1 is the native look's floor. extensions keep their own.
       - name: Set the minimum iOS version
@@ -199,6 +216,11 @@ jobs:
             printf -- '- `%s`: patched for signing with a certificate, so things like widgets and notifications work\n\n' "$(basename "$PATCHED_IPA")"
             printf -- 'The AltStore source reads these by name: `-LG.ipa` feeds Spotify Liquid Glass and\n'
             printf -- '`-LG-patched.ipa` feeds Spotify Liquid Glass patched.\n\n'
+            if [ "${PIXIE_BUILT:-0}" = 1 ]; then
+              printf 'Pixie, the download manager, is built in.\n\n'
+            else
+              printf 'Pixie, the download manager, is not in this build.\n\n'
+            fi
             printf 'Built from %s.\n' "$GITHUB_SHA"
             [ -z "$NOTES" ] || printf '\n%s\n' "$NOTES"
           } > release-body.md
