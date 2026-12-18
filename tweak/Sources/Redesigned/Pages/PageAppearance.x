@@ -87,7 +87,8 @@ static void barLaidOut(UIView *bar) {
 %end
 
 %ctor {
-    if (!SGRedesignedUI()) return;
+    // From iOS 26 no page asks for the blur off, so SGRSyncBarBlur changes nothing there.
+    if (!SGRedesignedUI() || !SGBelowiOS26()) return;
     // Spotify 9.2.2 made the bar a Swift class.
     sg_barClass = NSClassFromString(@"SPNavigationBar") ?: SGRSwiftClass(@"ContainerUI_NavigationBarKit", @"SPNavigationBar");
     %init(SPNavigationBar = sg_barClass);
@@ -101,6 +102,7 @@ static void barLaidOut(UIView *bar) {
         });
     };
     for (NSNotificationName name in @[UIApplicationWillEnterForegroundNotification, UIApplicationDidBecomeActiveNotification]) {
+        // posted on main: UIKit posts both of these application notifications on the main thread.
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:comeback];
     }
 }

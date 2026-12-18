@@ -63,7 +63,11 @@ static void applyHeader(UIView *header) {
         idents[count] = buttons[i].ident;
         keys[count++] = &kButtonKeys[i];
     }
-    if (!count) return;
+    if (!count) {
+        // Downloads are independent of the optional artist visibility switches.
+        SGArtistUpdateDownloads(header);
+        return;
+    }
     UIView *found[count];
     SGFindIdentifiers(header, count, idents, keys, found);
 
@@ -83,6 +87,7 @@ static void applyHeader(UIView *header) {
             action.hidden = YES;
         }
     }
+    SGArtistUpdateDownloads(header);
 }
 
 static CGFloat bottomOf(UIView *v) {
@@ -126,13 +131,23 @@ static void closeUpTitle(UIView *header) {
 // the same clip, so the picture ends in a straight line well above the buttons. With the switch on,
 // the photo's lower part dissolves into a blurred copy of itself that reaches the header's bottom
 // and fades out there.
+
+// The blurred copy is drawn from a small version of the photo: blurred this much, the full size adds no detail
+// and only costs time. The sigma is scaled with the picture, so the look is the one a blur of the full size gives.
+static const CGFloat kBlurSide = 256;
+
 static UIImage *blurred(UIImage *image) {
     static CIContext *context;
-    if (!context) context = [CIContext contextWithOptions:nil];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ context = [CIContext contextWithOptions:nil]; });
     CIImage *input = [CIImage imageWithCGImage:image.CGImage];
     if (!input) return nil;
-    CIImage *output = [[input imageByClampingToExtent] imageByApplyingGaussianBlurWithSigma:MAX(input.extent.size.width / 18, 6)];
+    CGFloat sigma = MAX(input.extent.size.width / 18, 6);
+    CGFloat scale = MIN(1, kBlurSide / MAX(input.extent.size.width, input.extent.size.height));
+    if (scale < 1) input = [input imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    CIImage *output = [[input imageByClampingToExtent] imageByApplyingGaussianBlurWithSigma:sigma * scale];
     CGImageRef cg = [context createCGImage:[output imageByCroppingToRect:input.extent] fromRect:input.extent];
+    if (!cg) return nil;
     UIImage *result = [UIImage imageWithCGImage:cg];
     CGImageRelease(cg);
     return result;
@@ -145,8 +160,9 @@ static CAGradientLayer *fadeMask(CALayer *host, NSArray<NSNumber *> *locations) 
         mask.colors = @[(id)UIColor.blackColor.CGColor, (id)UIColor.blackColor.CGColor, (id)UIColor.clearColor.CGColor];
         host.mask = mask;
     }
-    mask.locations = locations;
-    mask.frame = host.bounds;
+    // Every layout of the header comes here, so only a changed value is written.
+    if (![mask.locations isEqualToArray:locations]) mask.locations = locations;
+    if (!CGRectEqualToRect(mask.frame, host.bounds)) mask.frame = host.bounds;
     return mask;
 }
 
@@ -155,9 +171,8 @@ static void applyPhotoFade(UIView *header) {
     UIView *artwork = SGFindIdentifier(header, @"Components.Header.UI.ArtworkImage", &kArtworkKey);
     UIView *clip = childOfHeader(artwork, header);
     if (!artwork || !clip || clip == artwork) return;
-    __block UIImageView *source = nil;
-    SGForEachView(artwork, ^(UIView *v) {
-        if (!source && [v isKindOfClass:UIImageView.class] && ((UIImageView *)v).image) source = (UIImageView *)v;
+    UIImageView *source = (UIImageView *)SGFirstView(artwork, ^BOOL(UIView *v) {
+        return [v isKindOfClass:UIImageView.class] && ((UIImageView *)v).image;
     });
 
     static char backdropKey, sourceKey;
@@ -174,23 +189,45 @@ static void applyPhotoFade(UIView *header) {
         objc_setAssociatedObject(header, &backdropKey, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (header.subviews.firstObject != backdrop) [header insertSubview:backdrop atIndex:0];
-    if (source.image && objc_getAssociatedObject(header, &sourceKey) != source.image) {
-        UIImage *soft = blurred(source.image);
-        if (soft) {
-            objc_setAssociatedObject(header, &sourceKey, source.image, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            backdrop.image = soft;
-        }
+    UIImage *image = source.image;
+    if (image && objc_getAssociatedObject(header, &sourceKey) != image) {
+        // The blur runs off the main thread. The photo is kept under sourceKey while it runs, so later layout
+        // passes do not start it again, and its result is shown only if the header still holds that photo.
+        // Until then the backdrop keeps what it showed, as it does while the photo loads.
+        objc_setAssociatedObject(header, &sourceKey, image, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        __weak UIView *weakHeader = header;
+        __weak UIImageView *weakBackdrop = backdrop;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            UIImage *soft = blurred(image);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIView *liveHeader = weakHeader;
+                UIImageView *liveBackdrop = weakBackdrop;
+                if (!liveHeader || !liveBackdrop || objc_getAssociatedObject(liveHeader, &sourceKey) != image) return;
+                // A photo that could not be blurred leaves no backdrop, and is not tried again at every layout.
+                liveBackdrop.image = soft;
+            });
+        });
     }
 
+    // Every layout of the header comes here, so only a changed value is written.
+    static NSArray<NSNumber *> *backdropStops, *clipStops;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        backdropStops = @[@0, @0.7, @1];
+        clipStops = @[@0, @0.55, @1];
+    });
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     CGRect photo = [artwork convertRect:artwork.bounds toView:header];
     CGFloat side = MAX(CGRectGetWidth(photo), CGRectGetHeight(header.bounds));
-    backdrop.frame = CGRectMake(CGRectGetMidX(photo) - side / 2, 0, side, CGRectGetHeight(header.bounds));
-    backdrop.subviews.firstObject.frame = backdrop.bounds;
-    backdrop.alpha = MIN(1, MAX(0, artwork.alpha));
-    fadeMask(backdrop.layer, @[@0, @0.7, @1]);
-    fadeMask(clip.layer, @[@0, @0.55, @1]);
+    CGRect frame = CGRectMake(CGRectGetMidX(photo) - side / 2, 0, side, CGRectGetHeight(header.bounds));
+    if (!CGRectEqualToRect(backdrop.frame, frame)) backdrop.frame = frame;
+    UIView *shade = backdrop.subviews.firstObject;
+    if (!CGRectEqualToRect(shade.frame, backdrop.bounds)) shade.frame = backdrop.bounds;
+    CGFloat alpha = MIN(1, MAX(0, artwork.alpha));
+    if (backdrop.alpha != alpha) backdrop.alpha = alpha;
+    fadeMask(backdrop.layer, backdropStops);
+    fadeMask(clip.layer, clipStops);
     [CATransaction commit];
 }
 
@@ -280,10 +317,9 @@ static BOOL anySectionSwitch(void) {
 // The heading's title, or @"" for a cell that is not a heading.
 static NSString *headingIn(UIView *cell) {
     __block NSString *title = nil;
-    SGForEachView(cell, ^(UIView *v) {
-        if (!title && SGClassNamed(v.class, @"SectionHeadingHome") && v.accessibilityLabel.length) {
-            title = v.accessibilityLabel;
-        }
+    SGFirstView(cell, ^BOOL(UIView *v) {
+        if (SGClassNamed(v.class, @"SectionHeadingHome") && v.accessibilityLabel.length) title = v.accessibilityLabel;
+        return title != nil;
     });
     return title ?: @"";
 }

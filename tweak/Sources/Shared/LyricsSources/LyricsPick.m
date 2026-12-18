@@ -10,6 +10,7 @@
 #import "Core/SGCore.h"
 #import "LyricsSources.h"
 #import "Shared/Lyrics/Lyrics.h"
+#import "Core/SGLRU.h"
 
 NSNotificationName const SGLyricsSourceChosenNotification = @"spotifyglass.lyricsSourceChosen";
 NSNotificationName const SGLyricsOffersDidChangeNotification = @"spotifyglass.lyricsOffersDidChange";
@@ -41,9 +42,10 @@ static const NSUInteger kAskedTracks = 10, kChosenTracks = 200, kAutomaticTracks
 @implementation SGLyricsAutomatic
 @end
 
-static NSMutableDictionary<NSString *, SGLyricsOfferAsk *> *sg_asks;
-static NSMutableDictionary<NSString *, NSString *> *sg_chosen;
-static NSMutableDictionary<NSString *, SGLyricsAutomatic *> *sg_automatic;   // the last tracks in sg_chosen
+// Least recently used go first. An ask still waiting on a source stays; a pick that goes takes its Automatic with it.
+static SGLRU<NSString *, SGLyricsOfferAsk *> *sg_asks;
+static SGLRU<NSString *, NSString *> *sg_chosen;
+static SGLRU<NSString *, SGLyricsAutomatic *> *sg_automatic;   // the last tracks in sg_chosen
 
 NSString *SGLyricsChosenSource(NSString *trackID) {
     return trackID ? sg_chosen[trackID] : nil;
@@ -57,7 +59,6 @@ static NSDictionary<NSString *, SGLyricsResult *> *offersIn(SGLyricsOfferAsk *as
     return offers;
 }
 
-// Asks every source in the order without an answer kept and not being asked already.
 static void askMissing(SGLyricsOfferAsk *ask) {
     NSString *trackID = ask.trackID;
     NSMutableDictionary<NSString *, SGLyricsQuery *> *queries = [NSMutableDictionary dictionary];
@@ -96,13 +97,15 @@ static void askMissing(SGLyricsOfferAsk *ask) {
     }
 }
 
-// The track's ask, made if new, with every source missing an answer asked.
 static SGLyricsOfferAsk *askFor(NSString *trackID) {
-    if (!sg_asks) sg_asks = [NSMutableDictionary dictionary];
+    if (!sg_asks) {
+        sg_asks = [[SGLRU alloc] initWithLimit:kAskedTracks];
+        sg_asks.spare = ^BOOL(NSString *track, SGLyricsOfferAsk *ask) { return ask.asking.count > 0; };
+    }
     SGLyricsOfferAsk *ask = sg_asks[trackID];
     if (!ask) {
-        if (sg_asks.count >= kAskedTracks) [sg_asks removeAllObjects];
-        ask = sg_asks[trackID] = [SGLyricsOfferAsk new];
+        ask = [SGLyricsOfferAsk new];
+        sg_asks[trackID] = ask;
         ask.trackID = trackID;
         ask.answers = [NSMutableDictionary dictionary];
         ask.asking = [NSMutableSet set];
@@ -138,7 +141,6 @@ void SGLyricsOffers(NSString *trackID, NSTimeInterval wait, void (^done)(NSDicti
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), once);
 }
 
-// The track's lines and credit everywhere they show, at once.
 static void show(NSString *trackID, NSString *credit, NSArray<SGKaraokeLine *> *lines) {
     // The credit before the lines, which the lyrics page asks for once it has them.
     SGLyricsSetCredit(trackID, credit);
@@ -154,11 +156,10 @@ void SGLyricsChooseSource(NSString *trackID, NSString *key) {
     if (![result isKindOfClass:SGLyricsResult.class]) return;
     SGLyricsResult *lyrics = result;
     if (!sg_chosen) {
-        sg_chosen = [NSMutableDictionary dictionary];
-        sg_automatic = [NSMutableDictionary dictionary];
+        sg_chosen = [[SGLRU alloc] initWithLimit:kChosenTracks];
+        sg_automatic = [[SGLRU alloc] initWithLimit:kAutomaticTracks];
+        sg_chosen.evicted = ^(NSString *track, NSString *key) { [sg_automatic removeObjectForKey:track]; };
     }
-    if (sg_chosen.count >= kChosenTracks) [sg_chosen removeAllObjects];
-    if (sg_automatic.count >= kAutomaticTracks && !sg_automatic[trackID]) [sg_automatic removeAllObjects];
     if (!sg_chosen[trackID]) {
         SGLyricsAutomatic *automatic = [SGLyricsAutomatic new];
         automatic.kept = SGLyricsKeptAnswer(trackID);
@@ -218,6 +219,5 @@ void SGLyricsFetchAgain(NSString *trackID) {
     SGMusixmatchForget(trackID);
     SGSpicyLyricsForget(trackID);
     SGKaraokeAskAgain(trackID);
-    // The lyrics page drops its lines on this and takes the answer as it comes.
     [NSNotificationCenter.defaultCenter postNotificationName:SGLyricsSourceChosenNotification object:trackID];
 }

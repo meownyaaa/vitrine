@@ -21,7 +21,7 @@ static UIView *platterIn(UIView *view, NSUInteger depth) {
     for (UIView *sub in view.subviews) {
         if ([sub isKindOfClass:UIVisualEffectView.class] && object_getClass(view) == UIView.class)
             return view;
-        if ([NSStringFromClass(sub.class) isEqualToString:@"_UIContextMenuListView"]) continue;
+        if (SGClassIs(sub.class, @"_UIContextMenuListView")) continue;
         UIView *found = platterIn(sub, depth + 1);
         if (found) return found;
     }
@@ -29,7 +29,7 @@ static UIView *platterIn(UIView *view, NSUInteger depth) {
 }
 
 static void styleNativeContext(UIView *list) {
-    if (!list.window || !SGBelowiOS26()) return;
+    if (!list.window) return;
     UIView *platter = platterIn(list, 0);
     if (!platter) return;
     UIView *glass = SGRMenuGlass(platter, &kContextGlassKey, SGRMenuDim);

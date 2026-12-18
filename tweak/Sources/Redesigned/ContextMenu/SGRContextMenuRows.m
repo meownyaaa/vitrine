@@ -28,8 +28,9 @@ NSArray<UILabel *> *SGRContextMenuLabels(UIView *root) {
 
 static NSString *identifierIn(UIView *root) {
     __block NSString *found = nil;
-    SGForEachView(root, ^(UIView *view) {
-        if (!found && view.accessibilityIdentifier.length) found = view.accessibilityIdentifier;
+    SGFirstView(root, ^BOOL(UIView *view) {
+        if (view.accessibilityIdentifier.length) found = view.accessibilityIdentifier;
+        return found != nil;
     });
     return found;
 }
@@ -82,9 +83,10 @@ BOOL SGRContextMenuShowsIn(UIView *view, UIView *root) {
 BOOL SGRContextMenuChecked(UIView *row) {
     __block BOOL checked = NO;
     CGFloat half = row.bounds.size.width / 2;
-    SGForEachView(row, ^(UIView *view) {
-        if (checked || view == row || view.bounds.size.width < 8 || ![NSStringFromClass(view.class) containsString:@"IconView"]) return;
+    SGFirstView(row, ^BOOL(UIView *view) {
+        if (view == row || view.bounds.size.width < 8 || !SGClassNamed(view.class, @"IconView")) return NO;
         if (CGRectGetMinX([view convertRect:view.bounds toView:row]) > half && SGRContextMenuShowsIn(view, row)) checked = YES;
+        return checked;
     });
     return checked;
 }
@@ -148,6 +150,11 @@ SGRSheetRow *SGRContextMenuReadRow(UITableView *table, NSIndexPath *path) {
 
 static __weak UIView *sg_libraryCreateSource;
 static CFTimeInterval sg_libraryCreateAt;
+void SGRNoteLibraryCreateSource(UIView *source) {
+    if (!source.window) return;
+    sg_libraryCreateSource = source;
+    sg_libraryCreateAt = CACurrentMediaTime();
+}
 
 @interface SGRLibraryCreateTouch : NSObject <UIGestureRecognizerDelegate>
 - (void)markSource:(UILongPressGestureRecognizer *)touch;
@@ -156,8 +163,7 @@ static CFTimeInterval sg_libraryCreateAt;
 @implementation SGRLibraryCreateTouch
 - (void)markSource:(UILongPressGestureRecognizer *)touch {
     if (touch.state != UIGestureRecognizerStateBegan) return;
-    sg_libraryCreateSource = touch.view;
-    sg_libraryCreateAt = CACurrentMediaTime();
+    SGRNoteLibraryCreateSource(touch.view);
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture

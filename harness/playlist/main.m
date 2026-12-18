@@ -3,6 +3,8 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import "../download-mock.h"
+#import "Redesigned/Kit/SGRActionRow.h"
+#import "Redesigned/Kit/SGRRestyle.h"
 
 #pragma mark - Spotify's classes, by name
 
@@ -226,17 +228,14 @@ static UIView *actionButton(UIView *row, CGRect frame, NSString *identifier, NSS
     return action;
 }
 
-// What the redesign's row shows on Play's right: the label of the Kit's last round button, the trailing one.
+// The label of the trailing button or its Add counterpart in the separate-controls row.
 static NSString *trailingLabel(UIView *root) {
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
     while (stack.count) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
         if ([NSStringFromClass(v.class) isEqualToString:@"SGRHeaderInfo"]) {
-            UIView *trailing = nil;
-            for (UIView *sub in v.subviews) {
-                if ([NSStringFromClass(sub.class) isEqualToString:@"SGRMirrorButton"]) trailing = sub;
-            }
+            UIView *trailing = [v valueForKey:@"_trailing"];
             return trailing && !trailing.hidden ? trailing.accessibilityLabel : @"nothing";
         }
         [stack addObjectsFromArray:v.subviews];
@@ -393,7 +392,6 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
     // which is what put the pinned ⋯ a bar's height below the back button (trees/continuous/1.txt 2026-09-20).
     page.additionalSafeAreaInsets = UIEdgeInsetsMake(54, 0, 0, 0);
 
-    // the list
     UIScrollView *list = (UIScrollView *)box(page.view, _TtC35ListUXPlatform_FreeTierPlaylistImpl32FTPTouchCancellingCollectionView.class,
                                              CGRectMake(0, 0, W, H), @"SPTFreeTierPlaylistTableView");
     list.backgroundColor = [UIColor colorWithWhite:0.07 alpha:1];
@@ -551,7 +549,6 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
         return YES;
     }
 
-    // the header
     UIViewController *headerVC = [SPTFreeTierPlaylistEncoreHeaderViewController new];
     [page addChildViewController:headerVC];
     UIView *header = headerVC.view;
@@ -693,6 +690,10 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
     // Drawn by Lottie, its state in its identifier and in the Encore object behind it (issue #65).
     UIView *downloadAction = box(actions, UIView.class, CGRectMake(106, 0, 48, 48), nil);
     mockDownloadButton(box(downloadAction, UIView.class, downloadAction.bounds, nil));
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"plain-download"]) {
+        // Exercise forwarding when Spotify's button exposes no readable download state.
+        sgh_downloadButton.accessibilityIdentifier = @"Components.UI.DownloadButton";
+    }
     actionButton(actions, CGRectMake(154, 2, 44, 44), @"Components.UI.ContextMenuButton", @"More options");
 
     UIView *mixShuffle = box(container, UIView.class, CGRectMake(container.bounds.size.width - 124, 0, 124, 48), nil);
@@ -783,26 +784,33 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
         downloadScript();
         return YES;
     }
-    // `other saved`: save becomes download once the playlist is saved, and save again once it is removed, each
-    // change heard through the header controller's -update as on the phone (nothing is laid out).
+    // `other saved`: Add and Download act independently and follow changes through the header's -update.
     if ([NSProcessInfo.processInfo.arguments containsObject:@"saved"]) {
-        at(2, ^{ NSLog(@"[harness] saved: before, Play's right shows \"%@\"", trailingLabel(page.view)); });
-        at(2.5, ^{
+        at(2, ^{
+            SGRMirrorButton *download = (SGRMirrorButton *)SGRFindByIdentifier(page.view, @"Vitrine.Header.Download", NULL);
+            NSCAssert(download.source == sgh_downloadButton && download.window, @"Download must mirror Spotify's button");
+            NSCAssert([trailingLabel(page.view) isEqualToString:@"Save to Your Library"], @"Add must be available alongside Download");
+            __block NSUInteger taps = 0;
+            UIAction *action = [UIAction actionWithHandler:^(UIAction *unused) { taps++; }];
+            [sgh_downloadButton addAction:action forControlEvents:UIControlEventTouchUpInside];
+            [download sendActionsForControlEvents:UIControlEventTouchUpInside];
+            NSCAssert(taps == 1, @"The mirror must fire the original button once");
+            sgh_downloadButton.enabled = NO;
+            [download sendActionsForControlEvents:UIControlEventTouchUpInside];
+            NSCAssert(taps == 1, @"A disabled original must block the mirror's action");
+            [sgh_downloadButton removeAction:action forControlEvents:UIControlEventTouchUpInside];
+
+            sgh_downloadButton.enabled = YES;
             setAddTo(1);
             [(id)headerVC update];
-        });
-        at(3.2, ^{ NSLog(@"[harness] saved: saved, Play's right shows \"%@\"", trailingLabel(page.view)); });
-        at(4.5, ^{
-            setAddTo(0);
+            NSCAssert(download.window && [trailingLabel(page.view) isEqualToString:@"Remove from Your Library"],
+                      @"Saving must update Add and keep Download");
+            sgh_downloadButton.enabled = NO;
             [(id)headerVC update];
+            NSCAssert(!download.window && [trailingLabel(page.view) isEqualToString:@"Remove from Your Library"],
+                      @"The centered row must keep Add when Spotify disables Download");
+            NSLog(@"[harness] PASS: separate playlist controls, native action forwarding and disabled download fallback");
         });
-        at(5.2, ^{ NSLog(@"[harness] saved: removed, Play's right shows \"%@\"", trailingLabel(page.view)); });
-        at(6, ^{
-            ((UIButton *)sgh_downloadButton).enabled = NO;
-            setAddTo(1);
-            [(id)headerVC update];
-        });
-        at(6.7, ^{ NSLog(@"[harness] saved: saved, download disabled, Play's right shows \"%@\"", trailingLabel(page.view)); });
         return YES;
     }
     for (NSUInteger i = 0; i < 3; i++) {

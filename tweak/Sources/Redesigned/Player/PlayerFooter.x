@@ -46,8 +46,6 @@
 #import <objc/message.h>
 
 static const CGFloat kLyricsGlyphSize = 20;
-// Only Spotify Encore quote glyphs need a smaller visual footprint. The
-// original Apple SF Symbol (and all other Encore glyphs) stays untouched.
 static const CGFloat kSpotifyQuoteVisualScale = 0.875;
 // Filled and at full strength while the lyrics are up, the way the Music app marks the control that is on.
 static NSString *const kLyricsSymbol = @"quote.bubble", *const kLyricsSymbolOpen = @"quote.bubble.fill";
@@ -179,9 +177,9 @@ void SGRPlayerLyricsChanged(void) {
     [glyph.glyph setSymbol:open ? kLyricsSymbolOpen : kLyricsSymbol animated:animated];
     void (^mark)(void) = ^{
         glyph.enabled = enabled;
+        // After -setEnabled:, which writes the traits afresh: VoiceOver hears the open lyrics as the filled glyph shows them.
+        glyph.accessibilityTraits = (glyph.accessibilityTraits & ~UIAccessibilityTraitSelected) | (open ? UIAccessibilityTraitSelected : 0);
         glyph.glyph.tintColor = open ? SGRPrimary() : SGRSecondary();
-        // The Spotify symbols are opt-in. With the preference off, keep the
-        // original Apple quote.bubble / quote.bubble.fill glyph visible.
         if (SGRPlayerSpotifyIcons())
             SGRPlayerEncoreGlyphIn(glyph, open ? @"quoteActive" : @"quote");
     };
@@ -204,8 +202,6 @@ SGRGlyphButton *SGRPlayerLyricsGlyphIn(UIView *host) {
         objc_setAssociatedObject(host, &kLyricsGlyphKey, glyph, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (glyph.superview != host) [host addSubview:glyph];
-    // Match the same preference as the device and queue buttons. The default
-    // remains the original Apple Lyrics symbol, including its open state.
     if (SGRPlayerSpotifyIcons()) {
         SGRPlayerEncoreGlyphIn(glyph, SGRPlayerLyricsOpen() ? @"quoteActive" : @"quote");
     } else {
@@ -584,18 +580,12 @@ static void standInForQueue(SPTEncoreIconView *icon) {
 #pragma mark - the row
 
 static UIView *connectGlyphIn(UIView *holder) {
-    __block UIView *glyph = nil;
-    SGForEachView(holder, ^(UIView *view) {
-        if (!glyph && [view isKindOfClass:UIImageView.class] && ![view isKindOfClass:SGRGlyphView.class]
-            && view.bounds.size.width > 0 && view.bounds.size.width <= kGlyphMaxWidth) glyph = view;
+    return SGFirstView(holder, ^BOOL(UIView *view) {
+        return [view isKindOfClass:UIImageView.class] && ![view isKindOfClass:SGRGlyphView.class] &&
+               view.bounds.size.width > 0 && view.bounds.size.width <= kGlyphMaxWidth;
     });
-    return glyph;
 }
 
-// Compact now-playing bar only, on iOS 18 Legacy Glass: draw Apple's AirPlay
-// glyph when "Spotify's icons" is OFF, just like the full player. Preserve
-// Spotify's original Connect graphic when the preference is ON. The original
-// button, action, device status and accessibility remain untouched.
 void SGRPlayerAppleMiniConnectIn(UIView *bar) {
     if (!bar || !SGBelowiOS26() || !SGUseLegacyGlass() || SGRPlayerSpotifyIcons()) return;
     static char kMiniConnectKey;

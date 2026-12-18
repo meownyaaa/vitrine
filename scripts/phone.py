@@ -16,6 +16,7 @@
     scripts/phone.py play | pause | next
     scripts/phone.py seek 42 | seek --by -15            # to a position, or by an amount as Spotify's relative seeks do
     scripts/phone.py speed 1.5                         # playback speed, 1 when normal
+    scripts/phone.py gain 0                            # the mod's output gain, 0 to 1 (mutes a simulator test run)
     scripts/phone.py sing 1                            # Karaoke on (0 off)
     scripts/phone.py landscape 1                       # the redesign's landscape lyrics up (0 down), no turn needed
     scripts/phone.py lossless anchor --path P | lossless check | lossless stop   # a local FLAC in place of Spotify's sound
@@ -40,8 +41,9 @@ something began, so `player.more` then `wait --log ...` sees a line that came be
 The server listens on the phone's loopback only, port 8085, so this goes through iproxy over USB: it uses
 whatever already answers on 127.0.0.1:8085 (an iproxy left running, or the simulator, whose apps share the
 Mac's loopback) and otherwise starts iproxy and leaves it running for the next call. PHONE_PORT changes the
-port. Over Tailscale: PHONE_HOST=100.71.6.75 scripts/phone.py state (PHONE_TOKEN, or the token from the
-device log; FLEX builds listen on the phone's Tailscale address too, token required). Needs a FLEX build (make install FLEX=1) open in the foreground: iOS suspends it in the background.
+port. Over Tailscale: PHONE_HOST=100.x.y.z scripts/phone.py state (PHONE_TOKEN, or the token from the
+device log at PHONE_LOG, by default out/spotifyglass.log, where scripts/dump-log.sh suggests saving it;
+FLEX builds listen on the phone's Tailscale address too, token required). Needs a FLEX build (make install FLEX=1) open in the foreground: iOS suspends it in the background.
 """
 import base64
 import json
@@ -60,7 +62,7 @@ PORT = int(os.environ.get("PHONE_PORT", "8085"))
 # Over Tailscale instead of the cable: the phone's tailnet address and the token the app logs at launch
 # ("driver: tailnet listener on 100.x.y.z:8085, token ..."), read from the device log when not given.
 HOST = os.environ.get("PHONE_HOST")
-LOG = "/tmp/claude-501/device.log"
+LOG = os.environ.get("PHONE_LOG", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "out", "spotifyglass.log"))
 
 
 def token():
@@ -75,7 +77,7 @@ def token():
         sys.exit(f"no PHONE_TOKEN and no token in {LOG}: run once over the cable, or read it from the app's log")
     return found[-1]
 # The argument a command takes without a flag.
-POSITIONAL = {"type": "text", "menu.pick": "title", "seek": "seconds", "speed": "arg", "sing": "arg", "lossless": "arg", "tab": "arg", "settings.page": "title"}
+POSITIONAL = {"type": "text", "menu.pick": "title", "seek": "seconds", "speed": "arg", "gain": "arg", "sing": "arg", "lossless": "arg", "tab": "arg", "settings.page": "title"}
 
 
 def port_open():

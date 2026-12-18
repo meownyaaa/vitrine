@@ -125,6 +125,7 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
     [_timer invalidate];
     __weak typeof(self) weakSelf = self;
     _timer = [NSTimer timerWithTimeInterval:kTick repeats:YES block:^(NSTimer *timer) { [weakSelf tick]; }];
+    _timer.tolerance = kTick / 10;
     // Common modes, so the line still moves on while the lines are dragged.
     [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
 }
@@ -165,7 +166,7 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
     _lines = lyrics.karaokeLines;
     _timed = SGKaraokeLinesTiming(_lines) != SGKaraokeTimingNone;
     if (!_lines.count) {
-        _status.text = SGImportedLRCLinkedTo(_uri) ? @"This LRC file has no lines to show." : @"No imported lyrics for this track.";
+        _status.text = SGImportedLRCLinkedTo(_uri) ? @"This lyrics file has no lines to show." : @"No imported lyrics for this track.";
         return;
     }
     _status.hidden = YES;
@@ -209,6 +210,8 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
 }
 
 - (void)tick {
+    // Music plays on in the background, where nobody sees the lines; the first tick back catches up.
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
     SPTPlayerState *state = SGPlayerState();
     NSString *uri = SGURIString(state.track.URI);
     if (uri && ![uri isEqualToString:_uri]) [self load:state uri:uri];

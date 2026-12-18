@@ -1,5 +1,3 @@
-// LocalFiles.h says what is kept and why the file is not written.
-//
 // Threading: the edits are read on whatever thread Spotify reads a track's metadata on, so the table is
 // swapped whole under a lock; they are written on the main thread.
 #import <os/lock.h>
@@ -39,6 +37,10 @@ static void storeEdits(NSDictionary<NSString *, NSDictionary *> *edits) {
     os_unfair_lock_unlock(&sg_lock);
     if (edits.count) [NSUserDefaults.standardUserDefaults setObject:edits forKey:SGKeyLocalFileEdits];
     else [NSUserDefaults.standardUserDefaults removeObjectForKey:SGKeyLocalFileEdits];
+}
+
+NSDictionary<NSString *, NSDictionary *> *SGLocalFileEditsTable(void) {
+    return allEdits();
 }
 
 NSDictionary<NSString *, id> *SGLocalFileEditFor(NSString *uri) {

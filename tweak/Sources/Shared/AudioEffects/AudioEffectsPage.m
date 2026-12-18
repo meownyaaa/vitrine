@@ -444,13 +444,7 @@ static UIFont *tabular(UIFont *font) {
     UITableViewCell *cell = SGDequeueCell(table, @"choice");
     SGFillCell(cell, SGL(_row.names[(NSUInteger)path.row]), nil, nil, nil);
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    BOOL chosen = path.row == choiceIndex(_row);
-    if (chosen) {
-        UIImageView *tick = SGSymbolView(@"checkmark", 13, UIImageSymbolWeightSemibold, 16);
-        tick.tintColor = SGGreen();
-        cell.accessoryView = tick;
-    }
-    cell.accessibilityTraits = chosen ? UIAccessibilityTraitButton | UIAccessibilityTraitSelected : UIAccessibilityTraitButton;
+    SGCheckCell(cell, path.row == choiceIndex(_row), SGGreen());
     return cell;
 }
 
@@ -554,6 +548,7 @@ static UIFont *tabular(UIFont *font) {
     // A canceled back swipe appears the page again without it ever disappearing, so the old timer goes first.
     [_ticker invalidate];
     _ticker = [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    _ticker.tolerance = 0.1;
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
@@ -790,6 +785,7 @@ static UIFont *tabular(UIFont *font) {
 
 // Once a second while the page shows: what the engine is doing, and whether an effect's change failed.
 - (void)tick {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     [self showStatus];
     UITableView *table = self.tableView;
     [_effects enumerateObjectsUsingBlock:^(SGDSPEffect *e, NSUInteger i, BOOL *stop) {

@@ -32,8 +32,9 @@ SG_DRIVER ?= 0
 spotifyglass_CFLAGS += -DSG_DRIVER=$(SG_DRIVER)
 spotifyglass_FRAMEWORKS := UIKit QuartzCore UniformTypeIdentifiers MediaPlayer CoreImage AudioToolbox AVFoundation CoreHaptics Accelerate CoreMotion CoreML CoreText OSLog PhotosUI ImageIO Vision
 # zlib unpacks KuGou's KRC lyrics (Shared/LyricsSources/KuGou.m).
-spotifyglass_LIBRARIES := z
-# Runtime swizzling instead of Substrate so the dylib has no extra dependency inside the IPA.
+spotifyglass_LIBRARIES := z sqlite3
+# Logos hooks go through the Objective-C runtime, not Substrate. The dylib still links CydiaSubstrate,
+# for the MSHookMessageEx call in Redesigned/Player/PlayerFooter.x.
 spotifyglass_LOGOS_DEFAULT_GENERATOR := internal
 
 # The audio effects' third-party C (vendor/audio: libbs2b, WDL's EEL2) is built by its own Makefile into a
@@ -54,8 +55,10 @@ sg-audio:
 	@$(MAKE) --no-print-directory -C $(SG_AUDIO) PLATFORM=ios
 
 # The layers of Sources/ stay apart (scripts/check-layers.sh): an import across them fails the build.
+# The traps AGENTS.md lists that a script can see fail it too (scripts/check-traps.sh).
 # The app language tables hold to one set of lines (scripts/check-languages.py), or the build fails too.
 # A copy of tweak/ made without the scripts beside it builds unchecked.
 before-all::
 	@if [ -x ../scripts/check-layers.sh ]; then ../scripts/check-layers.sh Sources; fi
+	@if [ -x ../scripts/check-traps.sh ]; then ../scripts/check-traps.sh Sources; fi
 	@if [ -f ../scripts/check-languages.py ]; then python3 ../scripts/check-languages.py Sources; fi

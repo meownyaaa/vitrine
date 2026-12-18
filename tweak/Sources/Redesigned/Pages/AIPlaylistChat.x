@@ -56,7 +56,7 @@ static BOOL sBubbleHooked, sCardHooked;
 #pragma mark - the black and the fades
 
 static BOOL isGradient(UIView *view) {
-    return [NSStringFromClass(view.class) hasSuffix:@"GradientView"];
+    return SGClassEndsWith(view.class, @"GradientView");
 }
 
 // A fade: concealed by its layer, not by the view's alpha (Spotify animates that) nor its hidden flag.
@@ -104,7 +104,7 @@ static void clearFadePlates(UIView *host) {
 }
 
 static BOOL isFooter(UIView *view) {
-    return [NSStringFromClass(view.class) containsString:@"ChatFooter"];
+    return SGClassNamed(view.class, @"ChatFooter");
 }
 
 #pragma mark - the last response
@@ -160,7 +160,6 @@ static void dressBubble(UIView *bubble) {
     CGRect plate = plateOf(bubble);
     if (bubble.layer.mask) bubble.layer.mask = nil;
     clearPaint(bubble);
-    // No border of the bubble's own.
     if (bubble.layer.borderWidth > 0) bubble.layer.borderWidth = 0;
 
     UIView *glass = SGGlassFor(bubble, &kBubbleGlassKey);
@@ -282,10 +281,9 @@ void SGRAIPlaylistDressChat(UIView *page) {
         }
     }
     clearFadePlates(page);
-    // Views whose class has no pass of its own here are found by walking the page.
     if (sBubbleHooked && sCardHooked) return;
     SGForEachView(page, ^(UIView *view) {
-        if (!sBubbleHooked && [view.superview.accessibilityIdentifier isEqualToString:kOverlayRow] && [NSStringFromClass(view.class) hasSuffix:@"ChatBubble"]) dressBubble(view);
+        if (!sBubbleHooked && [view.superview.accessibilityIdentifier isEqualToString:kOverlayRow] && SGClassEndsWith(view.class, @"ChatBubble")) dressBubble(view);
         else if (!sCardHooked && [view.accessibilityIdentifier isEqualToString:kCardButton]) dressCard(view);
     });
 }

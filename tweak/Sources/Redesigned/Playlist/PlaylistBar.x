@@ -69,7 +69,7 @@ static BOOL isPageScrim(UIView *view) {
 // in a button of its own, deeper down).
 static UIView *titleIn(UIView *bar, UILabel **text) {
     for (UIView *sub in bar.subviews) {
-        if (![NSStringFromClass(sub.class) hasSuffix:@"EncoreLabel"]) continue;
+        if (!SGClassEndsWith(sub.class, @"EncoreLabel")) continue;
         for (UIView *inner in sub.subviews) {
             if ([inner isKindOfClass:UILabel.class] && ((UILabel *)inner).text.length) {
                 if (text) *text = (UILabel *)inner;
@@ -87,7 +87,6 @@ static BOOL isDressedPage(UIView *bar) {
     return SGRPinnedBackIn(page) != nil;
 }
 
-// Whether this bar is one the redesign dresses: a playlist's (Liked Songs apart), a dressed album's or artist's.
 static BOOL handles(UIView *bar) {
     UIViewController *headerVC = SGRPlaylistHeaderOf(bar);
     return isPremiumBar(bar) || (headerVC ? !isLikedSongs(headerVC) : isDressedPage(bar));
@@ -107,7 +106,7 @@ static void apply(UIView *bar) {
 
 
     for (UIView *sub in bar.subviews) {
-        if ([NSStringFromClass(sub.class) containsString:@"GradientView"]) maskAway(sub);
+        if (SGClassNamed(sub.class, @"GradientView")) maskAway(sub);
     }
     if (SGIsVisibleColor(bar.layer.backgroundColor)) bar.backgroundColor = UIColor.clearColor;
 
@@ -167,7 +166,7 @@ static void apply(UIView *bar) {
 // Spotify draws its colour back in from the scroll, with no layout pass of the bar's own.
 - (void)didAddSubview:(UIView *)subview {
     %orig;
-    if ([NSStringFromClass(subview.class) containsString:@"GradientView"]) apply((UIView *)self);
+    if (SGClassNamed(subview.class, @"GradientView")) apply((UIView *)self);
 }
 %end
 

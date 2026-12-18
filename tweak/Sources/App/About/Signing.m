@@ -43,7 +43,6 @@ NSString *SGSigningAppIdentifier(void) {
     return cached;
 }
 
-// Unreadable counts as fine: a guess here would cry wolf at a build that works.
 BOOL SGSigningOpensFromLockScreen(void) {
     NSString *appID = SGSigningAppIdentifier();
     return !appID || [appID isEqualToString:NSBundle.mainBundle.bundleIdentifier];
@@ -73,10 +72,11 @@ static void showFix(void) {
         SGOpenURL([SGRepoURL stringByAppendingString:@"#signing"]);
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:SGL(@"OK") style:UIAlertActionStyleCancel handler:nil]];
+    // Shown at launch too, over whatever is on top, where the alert would take the system's style.
+    SGPresentDark(sheet);
     [top presentViewController:sheet animated:YES completion:nil];
 }
 
-// nil while the signature is sound, which is what keeps the row out of Mod Settings entirely.
 SGModRow *SGSigningWarningRow(void) {
     if (SGSigningOpensFromLockScreen()) return nil;
     return SGWarningRow(@"The lock screen cannot open Spotify",

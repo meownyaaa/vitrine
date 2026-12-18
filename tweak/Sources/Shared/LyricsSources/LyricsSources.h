@@ -53,6 +53,9 @@
 // The source picked for the track from the player's ⋯ answered with this (SGLyricsKeepChosen), so it stands
 // over Spotify's own lines however either is timed. The walk's own answer never is, a pick standing or not.
 @property (nonatomic) BOOL picked;
+// The user's own file for the track (Shared/LocalFiles/LocalLyrics.m), linked to it or naming it by its Spotify id: the
+// walk ends with it and keeps it as picked, so it stands over every source and over Spotify's own lines.
+@property (nonatomic) BOOL linked;
 @end
 
 // What is known about the track when a source is asked. Only trackID is always there; the rest is
@@ -103,6 +106,10 @@ void SGLyricsPrefetch(NSString *trackID);
 // track Spotify has none for to the donor, and the walk to pass Genius over. Safe from any thread.
 NSInteger SGLyricsSpotifyHas(NSString *trackID);
 void SGLyricsNoteSpotifyHas(NSString *trackID, BOOL has);
+// How many times a table the player-track hook fills was emptied (the notes above, Karaoke's seen tracks): the hook
+// notes a track it has noted before only when this has moved. Safe from any thread.
+unsigned SGLyricsNotesEpoch(void);
+void SGLyricsNotesEmptied(void);
 // The remote-config values the lyrics feature forces while a source is on, nil for any other flag:
 // the player gives its cards this long to load before it shows the list without the slow ones, and
 // a source of the mod's can take longer than Spotify's default to answer.
@@ -147,6 +154,12 @@ BOOL SGLyricsReplyFailed(NSURLResponse *response, NSError *error);
 // line's translation and pronunciation added where the head has them; nil when the document holds no
 // line the page could show.
 NSArray<SGKaraokeLine *> *SGTTMLLines(NSString *xml);
+// The same with the head's AMLL metadata (<amll:meta key="musicName" value="…"/>) in `meta`, each key's values
+// in the document's order; nil when it has none. `translated` says whether the document has any translation, in
+// any language, so whether its lines depend on SGLyricsTranslationLanguage. Any thread.
+NSArray<SGKaraokeLine *> *SGTTMLLinesWithMeta(NSString *xml, NSDictionary<NSString *, NSArray<NSString *> *> **meta, BOOL *translated);
+// Whether it is a Spotify track's 22 character base62 id. Any thread.
+BOOL SGLyricsIsSpotifyID(NSString *trackID);
 // A line's pronunciation: timed `words` where the source has them, else `plain` estimated across the
 // line's own time; nil when it has neither or reads the same as `of`.
 SGKaraokeLine *SGLyricsPronunciation(NSArray<SGKaraokeWord *> *words, NSString *plain, SGKaraokeLine *of);
@@ -160,7 +173,6 @@ NSArray<NSString *> *SGLyricsTranslationLanguageNames(void);
 NSString *SGLyricsTranslationLanguage(void);
 
 
-// The sources themselves, each in its own file.
 extern SGLyricsAsk SGBiniLyricsAsk;
 extern SGLyricsAsk SGMusixmatchAsk;
 // Musixmatch's community translations of a track into `language`, by SGMusixmatchLineKey of each original
@@ -267,6 +279,9 @@ void SGLyricsDropChoice(NSString *trackID, NSString *key);
 extern NSNotificationName const SGLyricsSourceChosenNotification;
 // LyricsSources.m, for LyricsPick.m: the query a walk would start with, and a picked answer kept as the walk's.
 SGLyricsQuery *SGLyricsQueryFor(NSString *trackID);
+// Names a track the player has not named, for a walk asked for a track that is not playing (Pixie's offline lyrics).
+// Main queue, before SGLyricsFetch.
+void SGLyricsNoteTrackNames(NSString *trackID, NSString *title, NSString *artist);
 // How many source requests have failed since launch; any thread.
 NSUInteger SGLyricsFailures(void);
 void SGLyricsKeepChosen(NSString *trackID, SGLyricsResult *result);

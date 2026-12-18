@@ -29,18 +29,15 @@ static char kButtonGlassKey, kTitleGlassKey;
 static __weak UINavigationController *sg_profileNavigation;
 
 static UILabel *labelIn(UIView *root) {
-    __block UILabel *found = nil;
-    SGForEachView(root, ^(UIView *v) {
-        if (!found && [v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length) found = (UILabel *)v;
+    return (UILabel *)SGFirstView(root, ^BOOL(UIView *v) {
+        return [v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length;
     });
-    return found;
 }
 
 static void glassCapsule(UIView *control, UILabel *label, const void *key, CGFloat padding, CGFloat height, UIView *bar) {
     if (!control || !label) return;
     CGFloat content = ceil([label sizeThatFits:CGSizeMake(CGFLOAT_MAX, height)].width);
     if (content < 1) return;
-    // The capsule is a subview that reaches past its control.
     SGRUnclipUpTo(control, ^BOOL(UIView *v) { return v.superview == bar; });
     SGRGlassCapsuleInside(control, key, CGSizeMake(content + 2 * padding, height), NO);
 }
@@ -51,7 +48,6 @@ static void dressBar(UINavigationController *navigation) {
     if (!content) return;
     if (bar.overrideUserInterfaceStyle != UIUserInterfaceStyleDark) bar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
 
-    // Spotify's black behind the bar.
     UIView *backing = SGRChildNamed(bar, @"_UIBarBackground");
     if (backing && backing.alpha != 0) backing.alpha = 0;
 
@@ -60,7 +56,7 @@ static void dressBar(UINavigationController *navigation) {
 
     // Cancel and Save: a _UIButtonBarButton in each _UIButtonBarStackView, the label in its _UIModernBarButton.
     for (UIView *stack in content.subviews) {
-        if (![NSStringFromClass(stack.class) isEqualToString:@"_UIButtonBarStackView"]) continue;
+        if (!SGClassIs(stack.class, @"_UIButtonBarStackView")) continue;
         for (UIView *item in stack.subviews) {
             UIView *button = SGRChildNamed(item, @"_UIModernBarButton") ?: item;
             glassCapsule(button, labelIn(button), &kButtonGlassKey, kButtonPadding, kButtonHeight, bar);

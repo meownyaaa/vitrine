@@ -18,8 +18,6 @@
 //    again as the selection changes, so it is dressed from its own passes (SwiftUI._UIGraphicsView) and its fill is kept clear.
 //    It is dressed from the first pass, while it is still below the screen, or the black shows for as long as it slides in. The
 //    pane reaches up past the plate until the capsule has as much glass over it as under it.
-//
-// Both only below iOS 26 and while Redesigned UI is on.
 // Threading: main thread only.
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
@@ -53,7 +51,7 @@ static void hideFadeAbove(UIView *plate) {
         if (sub == plate || sub.bounds.size.height > 48) continue;
         if (fabs(sub.frame.size.width - plate.frame.size.width) > 1) continue;
         if (fabs(CGRectGetMaxY(sub.frame) - CGRectGetMinY(plate.frame)) > 1) continue;
-        if (![NSStringFromClass(sub.class) containsString:@"ShapeHitTestingView"]) continue;
+        if (!SGClassNamed(sub.class, @"ShapeHitTestingView")) continue;
         if (sub.alpha != 0) sub.alpha = 0;
     }
 }

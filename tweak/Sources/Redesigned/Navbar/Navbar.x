@@ -63,8 +63,6 @@ static BOOL tabPageShowing(void) {
 
 #pragma mark - the mod's own items
 
-// Drawn the way Spotify's own are, an Encore glyph or an SF Symbol at the glyphs' size
-// (Shared/Navigation/TabIcons.h).
 static UIView *iconView(NSDictionary *entry) {
     return SGTabIconView(entry[SGRNavbarIcon], [entry[SGRNavbarIconSet] isEqual:SGTabIconSetSymbols], itemColor());
 }
@@ -162,17 +160,19 @@ static UIView *iconView(NSDictionary *entry) {
 // rebuilt, and it is the name the Navbar page lists them under.
 static NSString *stockID(UIView *item) {
     __block NSString *text = nil;
-    SGForEachView(item, ^(UIView *v) {
-        if (!text && [v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length) text = ((UILabel *)v).text;
+    SGFirstView(item, ^BOOL(UIView *v) {
+        if ([v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length) text = ((UILabel *)v).text;
+        return text != nil;
     });
     return text ?: NSStringFromClass(item.class);
 }
 
 static void measureItem(UIView *item) {
     __block UIView *icon = nil, *label = nil;
-    SGForEachView(item, ^(UIView *v) {
-        if (!icon && [NSStringFromClass(v.class) containsString:@"IconView"] && v.bounds.size.width > 1) icon = v;
+    SGFirstView(item, ^BOOL(UIView *v) {
+        if (!icon && SGClassNamed(v.class, @"IconView") && v.bounds.size.width > 1) icon = v;
         if (!label && [v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length) label = v;
+        return icon && label;
     });
     if (icon) sg_iconBox = SGFrameIn(icon, item);
     if (!label) return;

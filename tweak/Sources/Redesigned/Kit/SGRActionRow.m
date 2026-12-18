@@ -1,10 +1,9 @@
-// The action row's controls: the Play capsule and the button that stands in for one of Spotify's.
-//
 // Both are drawn from what Spotify's own button shows, and neither keeps state of its own. The glyph is
 // looked for past what is hidden behind it -- a play button's glow ring is a hidden view holding an image
 // of its own, and taken for the glyph it put a soft green ring in the capsule (device, 2026-09-17) -- and
 // it is watched afterward, because Spotify swaps play for pause without laying the header out again.
 #import "Core/SGCore.h"
+#import "Settings/SGPage.h"
 #import "SGRActionRow.h"
 #import "SGRGlass.h"
 #import "SGRPass.h"
@@ -26,21 +25,23 @@ static char kCapsuleGlassKey, kMirrorGlassKey, kMirrorDimKey;
 // way of. `side` is the size to match, 0 for any image view that is showing.
 static UIImageView *glyphIn(UIView *button, CGFloat side) {
     __block UIImageView *glyph = nil;
-    SGForEachView(button, ^(UIView *v) {
-        if (glyph || ![v isKindOfClass:UIImageView.class] || !((UIImageView *)v).image) return;
-        if (side > 0 && (fabs(v.bounds.size.width - side) > 2 || fabs(v.bounds.size.height - side) > 2)) return;
+    SGFirstView(button, ^BOOL(UIView *v) {
+        if (![v isKindOfClass:UIImageView.class] || !((UIImageView *)v).image) return NO;
+        if (side > 0 && (fabs(v.bounds.size.width - side) > 2 || fabs(v.bounds.size.height - side) > 2)) return NO;
         for (UIView *up = v; up && up != button; up = up.superview) {
-            if (up.hidden || up.alpha <= 0.01) return;
+            if (up.hidden || up.alpha <= 0.01) return NO;
         }
         glyph = (UIImageView *)v;
+        return glyph != nil;
     });
     return glyph;
 }
 
 static NSString *wordIn(UIView *button) {
     __block NSString *word = nil;
-    SGForEachView(button, ^(UIView *v) {
-        if (!word && v.accessibilityLabel.length) word = v.accessibilityLabel;
+    SGFirstView(button, ^BOOL(UIView *v) {
+        if (v.accessibilityLabel.length) word = v.accessibilityLabel;
+        return word != nil;
     });
     return word;
 }
@@ -192,12 +193,13 @@ static UIFont *capsuleFont(void) {
 // hides while off) is on. `found` says whether the button has such a dot at all.
 static BOOL indicatorOn(UIView *button, BOOL *found) {
     __block UIView *dot = nil;
-    SGForEachView(button, ^(UIView *v) {
-        if (dot || v == button || [v isKindOfClass:UIImageView.class] || [v isKindOfClass:UILabel.class]) return;
+    SGFirstView(button, ^BOOL(UIView *v) {
+        if (v == button || [v isKindOfClass:UIImageView.class] || [v isKindOfClass:UILabel.class]) return NO;
         CGSize size = v.bounds.size;
-        if (size.width < 2 || size.width > 8 || size.height < 2 || size.height > 8) return;
+        if (size.width < 2 || size.width > 8 || size.height < 2 || size.height > 8) return NO;
         CGColorRef paint = v.layer.backgroundColor;
         if (paint && CGColorGetAlpha(paint) > 0.5) dot = v;
+        return dot != nil;
     });
     if (found) *found = dot != nil;
     for (UIView *up = dot; up && up != button; up = up.superview) {
@@ -458,8 +460,11 @@ static BOOL indicatorOn(UIView *button, BOOL *found) {
 }
 
 - (void)sgr_tap {
-    if ([self.source.accessibilityIdentifier hasPrefix:@"Components.UI.ContextMenuButton"]) SGAlbumQueueMarkSource(self.source);
-    SGRActivate(self.source);
+    UIView *source = self.source;
+    // Spotify's own button is off, so a tap on it would do nothing either.
+    if ([source isKindOfClass:UIControl.class] && !((UIControl *)source).enabled) return;
+    if ([source.accessibilityIdentifier hasPrefix:@"Components.UI.ContextMenuButton"]) SGAlbumQueueMarkSource(source);
+    SGRActivate(source);
     // The word is watched where Spotify writes it, but a button that rebuilds its content on the state it
     // just took writes the new word into a label the watch has never seen. So a tap, and only a tap, asks
     // the button again a moment later, which also moves the watch onto whatever label it ended up with. The
@@ -532,7 +537,7 @@ static const CGFloat kSheetBarHeight = 56;   // the Find page's SPNavigationBar
 // Whether the page is presented in one of Navigation's sheets (NavigationUI_SheetImpl).
 static BOOL inSheet(UIView *page) {
     for (UIResponder *r = page; r; r = r.nextResponder) {
-        if ([NSStringFromClass(r.class) containsString:@"NavigationUI_SheetImpl"]) return YES;
+        if (SGClassNamed(r.class, @"NavigationUI_SheetImpl")) return YES;
     }
     return NO;
 }
@@ -563,7 +568,8 @@ static void placeInCorner(UIView *page, UIView *button, BOOL leading, NSUInteger
         BOOL displaced = SGBelowiOS26() && CGRectGetMinY(inWindow) > 1 && fabs(inWindow.size.width - page.bounds.size.width) > 0.5;
         if (!displaced) y = [page convertPoint:CGPointMake(0, y) fromView:nil].y;
         // An iPad's page column starts below the status bar: centred in the navigation bar, as Spotify's back button is.
-        if (y < 0) y = MAX(0, (page.safeAreaInsets.top - side) / 2);
+        BOOL settingsBack = leading && SGBelowiOS26() && [page.nextResponder isKindOfClass:SGPage.class];
+        if (y < 0 && !settingsBack) y = MAX(0, (page.safeAreaInsets.top - side) / 2);
     }
     // A page in a sheet (the Add songs sheet's Find) has no status bar over it: its bar is the sheet's own row,
     // kSheetBarHeight high, with the circle centred in it.

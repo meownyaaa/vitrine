@@ -11,6 +11,12 @@ void SGBiquadRun(const SGBiquad *sections, SGBiquadState *states, int count, flo
     for (int s = 0; s < count; s++) {
         SGBiquad q = sections[s];
         SGBiquadState state = states[s];
+        // A flat design (a band at 0 dB) hands each sample on as it is once what an earlier design left in its state
+        // has died away, so from then on it is not run. Dropping the state at once would click.
+        if (q.b0 == 1 && q.b1 == q.a1 && q.b2 == q.a2 && fabs(state.s1) + fabs(state.s2) < 1e-9) {
+            states[s] = (SGBiquadState){0};
+            continue;
+        }
         for (uint32_t i = 0; i < frames; i++) lane[i] = (float)SGBiquadTick(&q, &state, lane[i]);
         states[s] = state;
     }
@@ -259,9 +265,14 @@ SGBiquad *SGDSPDDCFor(const SGDSPDDC *ddc, double rate, int *count) {
 
 #pragma mark - GraphicEQ
 
+// Each point is its frequency, its gain and its place in the text. qsort may reorder equal items, so two points
+// of one frequency are ordered by that place, and the one given last sorts last.
+enum { PointSize = 3 };
+
 static int byFrequency(const void *a, const void *b) {
-    double fa = ((const double *)a)[0], fb = ((const double *)b)[0];
-    return fa < fb ? -1 : fa > fb;
+    const double *pa = a, *pb = b;
+    if (pa[0] != pb[0]) return pa[0] < pb[0] ? -1 : 1;
+    return pa[2] < pb[2] ? -1 : pa[2] > pb[2];
 }
 
 bool SGDSPParseGraphicEq(const char *text, SGDSPGraphicCurve *curve) {
@@ -286,19 +297,20 @@ bool SGDSPParseGraphicEq(const char *text, SGDSPGraphicCurve *curve) {
         if (!isfinite(frequency) || !isfinite(gain) || frequency < 0) continue;
         if (count == capacity) {
             capacity = capacity ? capacity * 2 : 64;
-            double *grown = capacity <= (1 << 16) ? realloc(pairs, capacity * 2 * sizeof *pairs) : NULL;
+            double *grown = capacity <= (1 << 16) ? realloc(pairs, capacity * PointSize * sizeof *pairs) : NULL;
             if (!grown) break;
             pairs = grown;
         }
-        pairs[count * 2] = frequency;
-        pairs[count * 2 + 1] = fmax(-60, fmin(30, gain));
+        pairs[count * PointSize] = frequency;
+        pairs[count * PointSize + 1] = fmax(-60, fmin(30, gain));
+        pairs[count * PointSize + 2] = count;
         count++;
     }
     if (!count) {
         free(pairs);
         return false;
     }
-    qsort(pairs, count, 2 * sizeof *pairs, byFrequency);
+    qsort(pairs, count, PointSize * sizeof *pairs, byFrequency);
     curve->frequencies = malloc(count * sizeof(double));
     curve->gains = malloc(count * sizeof(double));
     if (!curve->frequencies || !curve->gains) {
@@ -308,10 +320,10 @@ bool SGDSPParseGraphicEq(const char *text, SGDSPGraphicCurve *curve) {
     }
     // A frequency given twice keeps its last gain.
     for (int i = 0; i < count; i++) {
-        double frequency = fmax(pairs[i * 2], 1);
+        double frequency = fmax(pairs[i * PointSize], 1);
         if (curve->count && curve->frequencies[curve->count - 1] == frequency) curve->count--;
         curve->frequencies[curve->count] = frequency;
-        curve->gains[curve->count] = pairs[i * 2 + 1];
+        curve->gains[curve->count] = pairs[i * PointSize + 1];
         curve->count++;
     }
     free(pairs);

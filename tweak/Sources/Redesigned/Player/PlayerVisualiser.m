@@ -187,6 +187,7 @@ static UIColor *lit(UIColor *color, CGFloat luminance) {
     }
     [center addObserver:self selector:@selector(artworkChanged) name:SGRNowPlayingArtworkDidChangeNotification object:nil];
     SGRObservePlayerTransition(self, ^(id owner) { [owner updateMotion]; }, ^(id owner) { [owner updateMotion]; });
+    [center addObserver:self selector:@selector(updateMotion) name:SGRCoveringWindowDidChangeNotification object:nil];
     SGAddPlayerStateObserver(self);
     [self artworkChanged];
     [self draw];
@@ -308,7 +309,7 @@ static UIColor *lit(UIColor *color, CGFloat luminance) {
 - (void)updateMotion {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotion) object:nil];
     BOOL front = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
-    BOOL may = self.window && front && !NSProcessInfo.processInfo.lowPowerModeEnabled;
+    BOOL may = self.window && front && !NSProcessInfo.processInfo.lowPowerModeEnabled && !SGRCoveredByWindow(self);
     NSTimeInterval wait = SGPlayerTransitionEnds() - CACurrentMediaTime();
     if (may && (wait > 0 || SGRPlayerIsTransitioning())) {
         may = NO;
@@ -437,7 +438,8 @@ static void shape(CAShapeLayer *layer, const float *bands, CGFloat width, CGFloa
 - (void)draw {
     CGRect bounds = self.bounds;
     if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
-    float opacity = kPulseFloor + (1 - kPulseFloor) * _pulse;
+    // To 1/256, a step too small to see: the pulse decays on in silence long after the opacity it shows stands still.
+    float opacity = roundf((kPulseFloor + (1 - kPulseFloor) * _pulse) * 256) / 256;
     if (CGRectEqualToRect(bounds, _drawn.bounds) && _baseline == _drawn.baseline && _screenHeight == _drawn.screenHeight
         && opacity == _drawn.opacity && !memcmp(_front, _drawn.front, sizeof _front) && !memcmp(_back, _drawn.back, sizeof _back)) return;
     _drawn.bounds = bounds;

@@ -226,6 +226,7 @@ static UIBlurEffect *blurEffect(void) {
     [center addObserver:self selector:@selector(updateDim) name:UIAccessibilityDarkerSystemColorsStatusDidChangeNotification object:nil];
     [center addObserver:self selector:@selector(updateDim) name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
     SGRObservePlayerTransition(self, ^(id owner) { [owner updateMotion]; }, ^(id owner) { [owner updateMotion]; });
+    [center addObserver:self selector:@selector(updateMotion) name:SGRCoveringWindowDidChangeNotification object:nil];
     SGAddPlayerStateObserver(self);
     return self;
 }
@@ -351,7 +352,6 @@ static UIBlurEffect *blurEffect(void) {
     }
 }
 
-// The clip and the seam's blur fade out; `done` runs once they have.
 - (void)disappear:(void (^)(void))done {
     SGRAnimate(SGRMotionFade, ^{
         self->_picture.alpha = 0;
@@ -418,7 +418,7 @@ static UIBlurEffect *blurEffect(void) {
 - (void)updateMotion {
     BOOL front = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
     BOOL may = self.window && front && !SGRPlayerIsTransitioning() && !SGRReduceMotion() && !NSProcessInfo.processInfo.lowPowerModeEnabled
-        && !SGPlayerState().isPaused;
+        && !SGPlayerState().isPaused && !SGRCoveredByWindow(self);
     if (may) [_player play];
     else [_player pause];
     // A paused player still draws the clip's first frame, so the count runs whenever it is on screen in front.
@@ -444,7 +444,7 @@ static UIBlurEffect *blurEffect(void) {
 @end
 
 static SGRPlayerMotionView *sg_motion;
-static NSString *sg_track;   // the track playing
+static NSString *sg_track;
 static NSString *sg_shown;   // the track sg_motion is the clip of
 static NSUInteger sg_begun;   // counts the walks begun, so a poster read for an earlier one is dropped
 // The clip sg_motion plays and its poster, for the Player page's showcase (SGRPlayerMotionPreview).
@@ -628,7 +628,6 @@ static BOOL motionAllowed(void) {
     return !SGRReduceMotion() && !NSProcessInfo.processInfo.lowPowerModeEnabled;
 }
 
-// The clip can be seen: in a window, with the app in front.
 static BOOL seen(UIView *view) {
     return view.window && UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
 }
@@ -729,7 +728,6 @@ BOOL SGPlayerMenuAnimatedArtwork(void) {
 }
 
 void SGRPlayerMotionFollowBackground(void) {
-    // The playing track is let go, and looked up again when the background is Animated.
     clear(YES);
     [sg_follower restart];
 }

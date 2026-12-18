@@ -39,9 +39,6 @@
 #import "Redesigned/Kit/SGRKit.h"
 #import "Album.h"
 
-// Under the text rather than the whole row, as the Music app draws it; the trailing end clears the page
-// margin.
-static const CGFloat kHairline = 0.5;
 // Between the end of the title's text and the badge drawn after it.
 static const CGFloat kBadgeGap = 4;
 // Between the number's column and the text.
@@ -55,25 +52,12 @@ static void clearSurface(UIView *view) {
     if (color && SGIsBaseSurface(color.CGColor)) view.backgroundColor = UIColor.clearColor;
 }
 
-// `inset` is the room the track number takes at the leading edge, 0 without one.
+// Under the text rather than the whole row, as the Music app draws it, one pixel thick; the trailing end clears
+// the page margin. `inset` is the room the track number takes at the leading edge, 0 without one.
 static void applyHairline(UIView *row, CGFloat inset) {
-    CALayer *line = objc_getAssociatedObject(row, &kLineKey);
-    if (!line) {
-        line = [CALayer layer];
-        line.zPosition = 1;
-        objc_setAssociatedObject(row, &kLineKey, line, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    line.backgroundColor = SGRHairline().CGColor;
-    if (line.superlayer != row.layer) [row.layer addSublayer:line];
-    CGRect bounds = row.bounds;
     BOOL rtl = row.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
-    CGRect frame = CGRectMake(rtl ? SGRSideMargin : SGRSideMargin + inset, bounds.size.height - kHairline,
-                              MAX(0, bounds.size.width - 2 * SGRSideMargin - inset), kHairline);
-    if (CGRectEqualToRect(line.frame, frame)) return;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    line.frame = frame;
-    [CATransaction commit];
+    SGRLayoutHairline(row, &kLineKey, rtl ? SGRSideMargin : SGRSideMargin + inset,
+                      MAX(0, row.bounds.size.width - 2 * SGRSideMargin - inset));
 }
 
 #pragma mark - the artist line
@@ -252,7 +236,6 @@ static void applyCredit(UIView *cell, UIView *row, UIView *page, CGFloat inset) 
 
 #pragma mark - the track number
 
-// Takes the number off, and gives the row's text its place and its full width back.
 static void restoreNumber(UIView *row) {
     UIView *text = objc_getAssociatedObject(row, &kTextKey);
     if (text) {
@@ -267,9 +250,8 @@ static void restoreNumber(UIView *row) {
 // (RetrievalRowElementUI.TitleView in the tree of their album page): the title's is found by its class, and kept on
 // the row, where titleViewOf reads it first.
 static UIView *titleViewByClass(UIView *row) {
-    __block UIView *found = nil;
-    SGForEachView(row, ^(UIView *v) {
-        if (!found && [NSStringFromClass(v.class) hasSuffix:@"RetrievalRowElementUI9TitleView"]) found = v;
+    UIView *found = SGFirstView(row, ^BOOL(UIView *v) {
+        return SGClassEndsWith(v.class, @"RetrievalRowElementUI9TitleView");
     });
     objc_setAssociatedObject(row, &kTitleViewKey, found, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return found;
@@ -405,7 +387,6 @@ static void applyRow(UIView *cell, UIView *page) {
         noteBreak((UICollectionViewCell *)cell, NO);
         return;
     }
-    // The row, and every box the element framework wraps it in on the way back up to the cell.
     for (UIView *v = row; v; v = v.superview) {
         clearSurface(v);
         if (v == cell) break;
@@ -451,16 +432,7 @@ static void rowResized(UIView *row) {
 // cell class carries Home's sections and the album's footer too, and a walk up to the page on every pass of
 // every cell is what the answer is cached to avoid.
 static BOOL isTrackContent(UIView *content) {
-    static NSMutableDictionary<id, NSNumber *> *answers;
-    if (!answers) answers = [NSMutableDictionary dictionary];
-    Class cls = object_getClass(content);
-    if (!cls) return NO;
-    NSNumber *answer = answers[(id<NSCopying>)cls];
-    if (!answer) {
-        answer = @([NSStringFromClass(cls) containsString:@"RetrievalListStructuredData"]);
-        answers[(id<NSCopying>)cls] = answer;
-    }
-    return answer.boolValue;
+    return SGClassNamed(object_getClass(content), @"RetrievalListStructuredData");
 }
 
 %hook _TtC12Element_List18CollectionViewCell

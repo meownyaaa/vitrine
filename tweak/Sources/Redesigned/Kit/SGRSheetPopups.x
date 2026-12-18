@@ -27,6 +27,7 @@ static NSArray<NSString *> *contentMarkers(void) {
              @"AssistedCuration_",
              @"SPTSortingFilteringPickerViewController",
              @"FilterAndSort_PresentingImpl",
+             @"SmartShuffle_CoreImpl.PlayModePickerViewController",
              @"ShowPage_SortAndFilterImpl",
              @"TrackCredits_CreditsPageImpl",
              @"PlaylistCuration_AddToPlaylistImpl",
@@ -105,11 +106,9 @@ static NSArray<NSString *> *contentMarkers(void) {
              @"Blend_SocialPromptingImpl"];
 }
 
-// The reorder upsell is a SwiftUI hosting controller with no named module in its
-// runtime class. Recognise it only when a second sheet is presented over Queue.
 static BOOL containsController(UIViewController *root, NSString *marker, int depth) {
     if (!root || depth > 10) return NO;
-    if ([NSStringFromClass(root.class) containsString:marker]) return YES;
+    if (SGClassNamed(root.class, marker)) return YES;
     for (UIViewController *child in root.childViewControllers) {
         if (containsController(child, marker, depth + 1)) return YES;
     }
@@ -124,6 +123,9 @@ static BOOL queueReorderUpsell(UIViewController *sheet) {
 
 static BOOL isContent(UIViewController *controller) {
     NSString *name = NSStringFromClass(controller.class);
+    // Spotify 9.2.2 moved About SongDNA into SongDNAPages_AboutSongDNAPageImpl.
+    if (SGUseLegacyGlass() && [name containsString:@"SongDNAPages_AboutSongDNAPageImpl"] &&
+        [name containsString:@"AboutSongDNASheetViewController"]) return YES;
     for (NSString *marker in contentMarkers()) {
         if ([name containsString:marker]) return YES;
     }
@@ -147,7 +149,7 @@ static UIViewController *contentIn(UIViewController *controller, int depth) {
 static BOOL loadingIn(UIViewController *controller, int depth) {
     if (depth > 10) return NO;
     for (UIViewController *child in controller.childViewControllers) {
-        if ([NSStringFromClass(child.class) containsString:@"LoadableTemplateViewController"]) return YES;
+        if (SGClassNamed(child.class, @"LoadableTemplateViewController")) return YES;
         if (loadingIn(child, depth + 1)) return YES;
     }
     return NO;
@@ -173,7 +175,7 @@ static void clearOpaqueAbove(UIView *view) {
 
 // Glass is the mod's own: a visual effect view or a view of ours (SGLegacyGlassView and its body, rim and dim).
 static BOOL isGlass(UIView *view) {
-    return [view isKindOfClass:UIVisualEffectView.class] || [NSStringFromClass(view.class) hasPrefix:@"SG"];
+    return [view isKindOfClass:UIVisualEffectView.class] || SGClassStartsWith(view.class, @"SG");
 }
 
 // Every view below `view`, whatever its width: the opaque flag and a page-black fill on narrow views inside a row
@@ -260,7 +262,7 @@ static void chrome(UIViewController *sheet) {
     UIView *root = content.viewIfLoaded;
     if (root) {
         SGRGlassSheetChrome(root);
-        if ([NSStringFromClass(content.class) containsString:@"PlaylistCuration_AddToPlaylistImpl"]) clearSaveInPaint(root);
+        if (SGClassNamed(content.class, @"PlaylistCuration_AddToPlaylistImpl")) clearSaveInPaint(root);
         return;
     }
     // SwiftUI queue reorder upsell: the hosting controller has no stable module
@@ -282,10 +284,11 @@ static void chrome(UIViewController *sheet) {
 
 #pragma mark - the share menu and the listening modes picker
 
-// A view of the class whose name ends in `suffix`, near the top of the controller's view.
+// A view of the class whose name ends in `suffix`, near the top of the controller's view. `suffix` is a string
+// literal at every call, as SGClassEndsWith needs.
 static UIView *sheetNamed(UIView *root, NSString *suffix, int depth) {
     if (!root || depth > 4) return nil;
-    if ([NSStringFromClass(root.class) hasSuffix:suffix]) return root;
+    if (SGClassEndsWith(root.class, suffix)) return root;
     for (UIView *sub in root.subviews) {
         UIView *found = sheetNamed(sub, suffix, depth + 1);
         if (found) return found;
@@ -299,12 +302,21 @@ static void glassNamed(UIViewController *controller, NSString *suffix) {
 }
 
 static void pickerChrome(UIViewController *controller) {
-    glassNamed(controller, @"PlayModePickerView");
+    UIView *picker = sheetNamed(controller.viewIfLoaded, @"PlayModePickerView", 0);
+    if (!picker || picker.bounds.size.width <= 1) return;
+    UIView *pane = SGRSheetPaneOf(picker);
+    if (pane && pane != picker) {
+        // 9.2.2 hosts the picker 24pt inside the grey sheet-view. The
+        // outer sheet owns the only material, including its grabber area.
+        SGRRemoveSheetGlass(picker);
+        SGRGlassSheetChrome(picker);
+        clearOpaqueBelow(picker, 0);
+    } else SGRGlassSheetView(picker);
 }
 
 // On Spotify 9.1.90 the track's Share action opens
 // Share_MenuImpl.NativeShareMenuViewController, *not* ShareMenuViewControllerV2.
-// The old hook therefore never ran. Attach the queue-style glass to the
+// Attach the queue-style glass to the
 // real Navigation sheet before its first visible frame, then darken its pane.
 static char kNativeShareActionGlass, kNativeShareActionDim;
 static char kShareFirstAction, kShareThirdAction, kShareCopyLink, kShareMore;
@@ -313,16 +325,16 @@ static char kShareFirstAction, kShareThirdAction, kShareCopyLink, kShareMore;
 // graphics with the same runtime classes elsewhere in the application.
 static BOOL inNativeShareSection(UIView *view, BOOL onPlatform) {
     NSString *target = onPlatform ? @"OnPlatformSectionElement" : @"OffPlatformSectionElement";
+    NSString *other = onPlatform ? @"OffPlatformSectionElement" : @"OnPlatformSectionElement";
     for (UIView *v = view.superview; v; v = v.superview) {
-        NSString *name = NSStringFromClass(v.class);
-        if ([name containsString:target]) return YES;
-        if ([name containsString:onPlatform ? @"OffPlatformSectionElement" : @"OnPlatformSectionElement"]) return NO;
+        if (SGClassNamed(v.class, target)) return YES;
+        if (SGClassNamed(v.class, other)) return NO;
     }
     return NO;
 }
 
 static BOOL isShareActionRow(UIView *row) {
-    return [NSStringFromClass(row.class) containsString:@"PlatformGroupContainer"] &&
+    return SGClassNamed(row.class, @"PlatformGroupContainer") &&
            row.bounds.size.width >= 300 && row.bounds.size.height >= 90 && row.bounds.size.height < 130;
 }
 
@@ -339,7 +351,7 @@ static BOOL shareActionGraphicsReady(UIView *row) {
     CGFloat y = onPlatform ? 16 : 8;
     NSUInteger mask = 0;
     for (UIView *child in row.subviews) {
-        if (![NSStringFromClass(child.class) containsString:@"_UIGraphicsView"] ||
+        if (!SGClassNamed(child.class, @"_UIGraphicsView") ||
             child.hidden || child.alpha < 0.5 || fabs(child.bounds.size.width - width) > 2 ||
             fabs(child.bounds.size.height - width) > 2 || fabs(child.frame.origin.y - y) > 2)
             continue;
@@ -352,7 +364,7 @@ static BOOL shareActionGraphicsReady(UIView *row) {
 
 static UIView *backingInShareRow(UIView *row, const void *key, CGRect frame) {
     UIView *scroll = row.superview;
-    if (!scroll || ![NSStringFromClass(scroll.class) containsString:@"HostingScrollView"])
+    if (!scroll || !SGClassNamed(scroll.class, @"HostingScrollView"))
         return nil;
     UIView *backing = objc_getAssociatedObject(row, key);
     if (!backing) {
@@ -392,7 +404,7 @@ static void shareMoreGraphicsGlass(UIView *image) {
         return;
     }
     if (!isShareActionRow(row) || !inNativeShareSection(row, NO) ||
-        ![NSStringFromClass(image.class) containsString:@"_UIGraphicsView"] ||
+        !SGClassNamed(image.class, @"_UIGraphicsView") ||
         fabs(CGRectGetMinX(image.frame) - 256) > 3 ||
         fabs(CGRectGetMinY(image.frame) - 8) > 3 ||
         fabs(image.bounds.size.width - 56) > 3 ||
@@ -446,10 +458,8 @@ static void shareRowChrome(UIView *row) {
         // The graphics for More can be installed after the first row pass.
         // When present, put the backdrop immediately below that glyph.
         BOOL foundMore = NO;
-        // Keep the original SwiftUI row untouched; the backing lives in its
-        // scrolling parent and cannot replace a native graphics view.
         for (UIView *sub in row.subviews) {
-            if ([NSStringFromClass(sub.class) containsString:@"_UIGraphicsView"] &&
+            if (SGClassNamed(sub.class, @"_UIGraphicsView") &&
                 fabs(CGRectGetMinX(sub.frame) - 256) < 3 &&
                 fabs(CGRectGetMinY(sub.frame) - 8) < 3) {
                 shareMoreGraphicsGlass(sub);
@@ -516,7 +526,7 @@ static void shareScrollChrome(UIView *scroll) {
 static void sortChrome(UIViewController *controller) {
     if (SGRSheetPaneOf(controller.viewIfLoaded)) return;
     UIPresentationController *presentation = controller.presentationController;
-    if (![NSStringFromClass(presentation.class) isEqualToString:@"SPTSortingFilteringPresentationController"]) return;
+    if (!SGClassIs(presentation.class, @"SPTSortingFilteringPresentationController")) return;
     UIView *card = presentation.presentedView;
     if (card.bounds.size.width > 1) SGRGlassSheetView(card);
 }
@@ -585,7 +595,7 @@ static void rateChrome(UIViewController *controller) {
     if (!pane || pane.bounds.size.width < 300) return;
     SGRGlassSheetView(pane);
     SGForEachView(pane, ^(UIView *view) {
-        if (![NSStringFromClass(view.class) hasSuffix:@"GradientView"] || view.layer.hidden) return;
+        if (!SGClassEndsWith(view.class, @"GradientView") || view.layer.hidden) return;
         view.layer.hidden = YES;
         if (!view.layer.mask) view.layer.mask = [CALayer layer];
     });
@@ -614,7 +624,7 @@ static BOOL loaderIsRate(UIViewController *loader) {
 // and stays black, so the page it was opened from is the only tell.
 static BOOL underneathIsProfile(UIViewController *controller, int depth) {
     if (!controller || depth > 8) return NO;
-    if ([NSStringFromClass(controller.class) containsString:@"Profile_CommonImpl"]) return YES;
+    if (SGClassNamed(controller.class, @"Profile_CommonImpl")) return YES;
     for (UIViewController *child in controller.childViewControllers) {
         if (underneathIsProfile(child, depth + 1)) return YES;
     }
@@ -684,7 +694,6 @@ static void connectMenuChrome(UIViewController *controller) {
 
 // ViewDidLoad is the earliest predictable point before a lazily built
 // native Share menu can draw Spotify's temporary light root backing.
-// This is intentionally scoped to NativeShareMenuViewController only.
 @interface SGRNativeShareController : UIViewController @end
 %group SGRNativeSharePrefill
 %hook SGRNativeShareController
@@ -711,6 +720,14 @@ static void connectMenuChrome(UIViewController *controller) {
     if (!SGRedesignedUI() || !SGBelowiOS26()) return;
     %init(SGRSheetShadow);
     SGRPassSwiftController(@"NavigationUI_SheetImpl", @"ContainerViewController", ^(UIViewController *c) { chrome(c); });
+    // The content can be attached after the container's final layout pass.
+    // Use the same pane recipe as Queue, not its queue-only detent follower.
+    if (SGUseLegacyGlass()) {
+        SGRPassSwiftController(@"SongDNAPages_AboutSongDNAPageImpl", @"AboutSongDNASheetViewController", ^(UIViewController *c) {
+            UIView *root = c.viewIfLoaded;
+            if (root.window) SGRGlassSheetChrome(root);
+        });
+    }
     SGRPassSwiftController(@"Connect_ContextMenuPageImpl", @"ContextMenuViewController", ^(UIViewController *c) { connectMenuChrome(c); });
     SGRPassSwiftController(@"SmartShuffle_CoreImpl", @"PlayModePickerViewController", ^(UIViewController *c) { pickerChrome(c); });
     SGRPassController(NSClassFromString(@"SPTSortingFilteringPickerViewController"), ^(UIViewController *c) { sortChrome(c); });

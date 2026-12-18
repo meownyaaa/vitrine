@@ -51,7 +51,8 @@ static _Atomic uint64_t sg_readAt;
 
 static bool ringRead(uint64_t at, UInt32 frames, float *l, float *r) {
     atomic_store_explicit(&sg_readAt, at, memory_order_relaxed);
-    uint64_t start = atomic_load(&sg_ringStart), end = atomic_load(&sg_ringEnd);
+    // End first: the writer stores start before end, so a new end comes with a start at least as new.
+    uint64_t end = atomic_load(&sg_ringEnd), start = atomic_load(&sg_ringStart);
     if (at < start || at + frames > end || frames > kRing) return false;
     uint64_t i = at % kRing;
     UInt32 first = (UInt32)MIN((uint64_t)frames, kRing - i);
@@ -216,9 +217,10 @@ static float dot(const float *a, const float *b, vDSP_Length n) {
     return d;
 }
 
-// Normalized correlation of `capture` against `window` (both n long), and the gain that maps the file onto it.
-static float match(const float *capture, const float *window, vDSP_Length n, float *gain) {
-    float cc = dot(capture, window, n), aa = dot(window, window, n), ss = dot(capture, capture, n);
+// Normalized correlation of `capture` against `window` (both n long), and the gain that maps the file onto it. `ss`
+// is the capture's own dot product, the same for every lag.
+static float match(const float *capture, float ss, const float *window, vDSP_Length n, float *gain) {
+    float cc = dot(capture, window, n), aa = dot(window, window, n);
     if (gain) *gain = aa > 0 ? cc / aa : 0;
     return aa > 0 && ss > 0 ? cc / sqrtf(aa * ss) : 0;
 }
@@ -230,12 +232,13 @@ static uint64_t refine(int64_t from, int64_t to, float *score, float *gain) {
     uint32_t span = (uint32_t)(to - from) + sg_capLength;
     float *window = readMono(&sg_reader, from, span);
     uint64_t best = from;
+    float ss = dot(sg_cap, sg_cap, sg_capLength);
     *score = -2;
     for (int64_t lag = from; lag <= to; lag++) {
-        float s = match(sg_cap, window + (lag - from), sg_capLength, NULL);
+        float s = match(sg_cap, ss, window + (lag - from), sg_capLength, NULL);
         if (s > *score) { *score = s; best = lag; }
     }
-    match(sg_cap, window + (best - from), sg_capLength, gain);
+    match(sg_cap, ss, window + (best - from), sg_capLength, gain);
     free(window);
     return best;
 }

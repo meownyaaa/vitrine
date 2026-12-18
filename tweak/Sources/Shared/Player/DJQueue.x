@@ -12,8 +12,8 @@
 // (ESPGetStateRequest.nextTracksCap), two at first; it is raised here so the state's future is the whole segment. The
 // subscription is made once, at launch, before any context is known. Scoping it by the
 // *current* state would permanently leave DJ with two tracks when playback starts later;
-// do not do so. Only a request carrying an explicit context can be scoped. Remaining
-// context-free subscriptions retain the larger cap outside DJ (see docs/pr227-getstate-cap-measurement.md). The core gives no more than one segment whatever the cap (9.1.90: with a
+// do not do so. No request names its context (9.1.90), so every one is raised, and the
+// subscriptions keep the larger cap outside DJ (see docs/pr227-getstate-cap-measurement.md). The core gives no more than one segment whatever the cap (9.1.90: with a
 // cap of 80 the DJ's future was its 4 tracks and 2 voices); the next segment is made when the core comes to the last
 // track of this one. The core asks for it itself: the app gives it no context page then (no play, updateContext or
 // updateContextPage, 9.1.90), so there is nothing here to ask it earlier with.
@@ -165,7 +165,7 @@ CGFloat SGDJQueueActionLeadingEdge(UIView *page, UIView *edit) {
     __block CGFloat leading = CGRectGetMinX(editFrame);
     SGForEachView(page, ^(UIView *view) {
         if (view == edit || [view isDescendantOfView:edit] || [edit isDescendantOfView:view] ||
-            ![NSStringFromClass(view.class) isEqualToString:@"_TtCOOO17NowPlaying_ECMKit11QueueHeader2UI7Private10PillButton"]) return;
+            !SGClassIs(view.class, @"_TtCOOO17NowPlaying_ECMKit11QueueHeader2UI7Private10PillButton")) return;
         for (UIView *ancestor = view; ancestor && ancestor != page; ancestor = ancestor.superview) {
             if (ancestor.hidden || ancestor.alpha <= 0.01) return;
         }
@@ -195,11 +195,17 @@ static void drawNewSegmentButton(UIView *page) {
     static BOOL drawing;
     if (!page || drawing) return;
     drawing = YES;
+    // Outside the DJ's session, or with the button switched off, the page is not walked for Edit: a hidden
+    // button is drawn without it.
+    if (!(SGEnabled(SGKeyDJQueuePickButton) && sDJActive && isDJSession(SGPlayerState()))) {
+        hideNextDJSet(page);
+        drawing = NO;
+        return;
+    }
     UIView *edit = descendant(page, ^BOOL(UIView *view) {
         return [view.accessibilityIdentifier isEqualToString:@"queue-edit-button"];
     });
-    BOOL visible = SGEnabled(SGKeyDJQueuePickButton) && sDJActive && isDJSession(SGPlayerState()) && edit &&
-        ![objc_getAssociatedObject(page, &kNewSegmentEditPending) boolValue] && !queueInEdit(page);
+    BOOL visible = edit && ![objc_getAssociatedObject(page, &kNewSegmentEditPending) boolValue] && !queueInEdit(page);
     for (UIView *view = edit; view && view != page; view = view.superview) {
         if (view.hidden || view.alpha <= 0.01) { visible = NO; break; }
     }
@@ -237,7 +243,7 @@ void SGDJQueueFinishPick(BOOL changed) {
 static void placeReorderHandle(UITableViewCell *cell) {
     UIView *control = nil;
     for (UIView *view in cell.subviews) {
-        if ([NSStringFromClass(view.class) isEqualToString:@"UITableViewCellReorderControl"]) { control = view; break; }
+        if (SGClassIs(view.class, @"UITableViewCellReorderControl")) { control = view; break; }
     }
     if (!control || control.hidden || cell.bounds.size.width < 100 || control.frame.size.width <= 0) return;
     CGFloat width = cell.bounds.size.width, height = cell.bounds.size.height;
@@ -304,10 +310,13 @@ static void alignHeaderPlay(UIView *page) {
         content.layer.mask = mask;
     }
     CGFloat end = MAX(0, cut) / width, start = MAX(0, cut - fade) / width;
+    NSArray<NSNumber *> *locations = @[@0, @(start), @(end), @1];
+    // Every queue layout and the header's 0.5 s timer come here: a fade already in place is not written again.
+    if (CGRectEqualToRect(mask.frame, content.bounds) && [mask.locations isEqualToArray:locations]) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     mask.frame = content.bounds;
-    mask.locations = @[@0, @(start), @(end), @1];
+    mask.locations = locations;
     [CATransaction commit];
 }
 
@@ -367,11 +376,6 @@ static void drawHeaderSoon(void) {
 // (it builds it from the core's own), so which of them were removed is told only by what was ticked. Spotify keeps the
 // ticks itself (the table has one row selected at a time), so they are followed here, tap by tap.
 static NSMutableOrderedSet<NSString *> *sPicked;
-
-// Edit Remove hides the selected DJ rows in our model. Spotify 9.1.90
-// does not display a native Undo snackbar for those synthetic rows, so do not
-// attach a global UIControl interception to unrelated Spotify snackbars.
-// Native queue items retain Spotify's normal Undo behavior unchanged.
 
 // Whether the queue page is in its Edit: the table is always editing (that is how it shows the reorder handles), so
 // it is told by Edit's close button, which shows only then.
@@ -791,10 +795,13 @@ static void swipeDJRow(SPTPlayerTrack *row, CGFloat x) {
     sHeaderTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
         UIViewController *strong = page;
         if (!strong || !sDJActive) { [timer invalidate]; return; }
+        // A phone locked on the queue keeps it on screen while DJ plays: nothing is seen, so nothing is redrawn.
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
         drawHeaderAvatar(strong.view);
         alignHeaderPlay(strong.view);
         drawNewSegmentButton(strong.view);
     }];
+    sHeaderTimer.tolerance = 0.1;
 }
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;

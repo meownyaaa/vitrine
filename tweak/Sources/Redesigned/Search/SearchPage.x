@@ -170,7 +170,9 @@ static void followScroll(UIScrollView *list) {
     }
     BOOL shown = alpha > 0.5;
     UIView *glass = sg_headerPane;
-    if (camera) glass.superview.transform = up;
+    // Written only when it moves, as rise() writes: this runs on every frame of a scroll.
+    UIView *pane = glass.superview;
+    if (camera && pane && !CGAffineTransformEqualToTransform(pane.transform, up)) pane.transform = up;
     if (glass && shown != sg_faceGlassShown) {
         sg_faceGlassShown = shown;
         [UIView animateWithDuration:0.15 animations:^{ SGRShowGlass(glass, shown); }];
@@ -290,7 +292,7 @@ static void layoutHeader(UIStackView *row) {
     ]);
 }
 
-// The Home settings switch takes effect on the next Search layout.
+// The Search settings switch takes effect on the next Search layout.
 SGModRow *SGRSearchCodesRow(void) {
     SGModRow *codes = SGOptionRow(@"Spotify Codes", @"Show Spotify's original camera action in Search", SGRKeySearchSpotifyCodes);
     codes.changed = ^(BOOL enabled) {

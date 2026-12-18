@@ -85,7 +85,6 @@ static SGProblem fellBack(void) {
                  UIDevice.currentDevice.systemVersion]];
 }
 
-// One problem is the alert's title and message; several are a paragraph each under a count.
 static void tell(NSArray<SGProblem> *list) {
     NSString *title = list.count == 1 ? list[0][0] : [NSString stringWithFormat:@"%lu things to know", (unsigned long)list.count];
     NSMutableArray<NSString *> *paragraphs = [NSMutableArray array];
@@ -96,6 +95,8 @@ static void tell(NSArray<SGProblem> *list) {
                                                                   message:[paragraphs componentsJoinedByString:@"\n\n"]
                                                            preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    // Said at launch too, over whatever is on top, where the alert would take the system's style.
+    SGPresentDark(alert);
     [SGTopController() presentViewController:alert animated:YES completion:nil];
 }
 
@@ -140,10 +141,10 @@ static void offerCleanup(void) {
         });
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Keep" style:UIAlertActionStyleCancel handler:nil]];
+    SGPresentDark(alert);
     [SGTopController() presentViewController:alert animated:YES completion:nil];
 }
 
-// What about the install is worth saying.
 static NSArray<SGProblem> *installProblems(void) {
     NSMutableArray<SGProblem> *list = [NSMutableArray array];
     if (SGEeveeSpotifyInjected()) [list addObject:eevee()];
@@ -157,14 +158,21 @@ NSArray<SGModRow *> *SGEnvironmentWarningRows(void) {
     NSMutableArray<SGModRow *> *rows = [NSMutableArray array];
     if (SGEeveeSpotifyInjected())
         [rows addObject:SGWarningRow(@"EeveeSpotify is injected too", @"Tap for what that does", ^{ tell(@[eevee()]); })];
-    if (otherVersion())
-        [rows addObject:SGWarningRow([NSString stringWithFormat:@"Made for Spotify %@", joined(SGSpotifySupportedVersions, @"and")],
-                                     [NSString stringWithFormat:@"This is %@. Tap for what that does", SGSpotifyVersion()],
-                                     ^{ tell(@[version()]); })];
+    // Formats are looked up before they are filled in, so these rows come already in the app language.
+    if (otherVersion()) {
+        SGModRow *row = SGWarningRow([NSString stringWithFormat:SGL(@"Made for Spotify %@"), joined(SGSpotifySupportedVersions, @"and")],
+                                     [NSString stringWithFormat:SGL(@"This is %@. Tap for what that does"), SGSpotifyVersion()],
+                                     ^{ tell(@[version()]); });
+        row.subtitleTranslated = YES;
+        [rows addObject:row];
+    }
     if (withoutAppChanges())
         [rows addObject:SGWarningRow(@"Installed without the app changes", @"Tap for what that does", ^{ tell(@[appChanges()]); })];
-    if (chromaLeftovers().count)
-        [rows addObject:SGWarningRow(@"Chroma left files behind", [NSString stringWithFormat:@"%@ Vitrine never uses. Tap to delete", sizeOf(chromaLeftovers())], ^{ offerCleanup(); })];
+    if (chromaLeftovers().count) {
+        SGModRow *row = SGWarningRow(@"Chroma left files behind", [NSString stringWithFormat:SGL(@"%@ Vitrine never uses. Tap to delete"), sizeOf(chromaLeftovers())], ^{ offerCleanup(); });
+        row.subtitleTranslated = YES;
+        [rows addObject:row];
+    }
     return rows;
 }
 

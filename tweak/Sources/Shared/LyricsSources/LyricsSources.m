@@ -7,6 +7,7 @@
 // went on through every source for word timing took three seconds and more, and the card never came.
 // So the order is the priority, as it reads on the Lyrics page: a source further down is only asked
 // when those above it had nothing timed, and then only for what they lacked.
+#import "Core/SGLRU.h"
 #import "Core/SGCore.h"
 #import "LyricsSources.h"
 #import "Shared/Lyrics/Lyrics.h"
@@ -41,7 +42,7 @@ static NSString *const kLegacyNetEase = @"spotifyglass.neteaseWordTiming";
 #pragma mark - the requests the sources share
 
 // Every request any source has lost to the network or to a server too busy to answer, counted so a
-// walk can tell "no source has lyrics" from "a source could not say". Only the first is kept.
+// walk can tell "no source has lyrics" from "a source could not say".
 static _Atomic NSUInteger sg_failures;
 
 BOOL SGLyricsReplyFailed(NSURLResponse *response, NSError *error) {
@@ -200,7 +201,7 @@ NSArray<SGLyricsProvider *> *SGLyricsAllProviders(void) {
             make(SGSpicyLyricsKey, @"Spicy Lyrics", @"Community word syncs, your own key", SGSpicyLyricsAsk),
             make(@"qqmusic", @"QQ Music", @"Line timing, Chinese catalog", SGQQMusicAsk),
             make(@"kugou", @"KuGou", @"Word timing, Chinese catalog", SGKuGouAsk),
-            make(SGImportedLRCKey, @"Imported LRC", @"Your own .lrc files", SGImportedLRCAsk),
+            make(SGImportedLRCKey, @"Imported lyrics", @"Your own .lrc and .ttml files", SGImportedLRCAsk),
             make(@"genius", @"Genius", @"Untimed, when no other has lyrics", SGGeniusAsk),
         ];
     });
@@ -259,6 +260,18 @@ BOOL SGLyricsEnabled(void) {
 // request often lands a beat before the player moves on to its track, and comparing then left the
 // query nameless. A track the player has not reported starts with nothing, and the first source
 // that matches by id fills the rest in.
+// Main queue. Small: a name is only needed until the track's walk has started.
+static NSCache<NSString *, NSArray<NSString *> *> *sg_names;
+
+void SGLyricsNoteTrackNames(NSString *trackID, NSString *title, NSString *artist) {
+    if (!trackID.length || !title.length || !artist.length) return;
+    if (!sg_names) {
+        sg_names = [NSCache new];
+        sg_names.countLimit = 64;
+    }
+    [sg_names setObject:@[title, artist] forKey:trackID];
+}
+
 SGLyricsQuery *SGLyricsQueryFor(NSString *trackID) {
     SGLyricsQuery *query = [SGLyricsQuery new];
     query.trackID = trackID;
@@ -272,7 +285,12 @@ SGLyricsQuery *SGLyricsQueryFor(NSString *trackID) {
         return query;
     }
     SPTPlayerTrack *track = SGKaraokeTrackFor(trackID);
-    if (!track) return query;
+    if (!track) {
+        NSArray<NSString *> *names = [sg_names objectForKey:trackID];
+        query.title = names.firstObject;
+        query.artist = names.lastObject;
+        return query;
+    }
     query.title = track.trackTitle;
     query.artist = track.artistName;
     NSDictionary<NSString *, NSString *> *metadata = track.metadata;
@@ -296,13 +314,25 @@ static void learnFrom(SGLyricsQuery *query, SGLyricsResult *result) {
 
 #pragma mark - the walk
 
-// Main queue only, except sg_missing and sg_credits.
+// A table that empties when full keeps the playing track's entry, as an SGLRU does.
+static void emptyKeepingPlaying(NSMutableDictionary *table) {
+    NSString *playing = SGLRUPlaying();
+    id keep = playing ? table[playing] : nil;
+    [table removeAllObjects];
+    if (keep) table[playing] = keep;
+}
+
+// Main queue only, except sg_missing, sg_credits and sg_spotifyHas. sg_credits is an SGLRU: past its limit the least
+// recently used goes. Not an NSCache, which iOS empties when Spotify goes to the background. sg_kept stays a
+// dictionary that empties when full, so a walk forgets its answers at a known point (harness/lyrics-walk relies on it).
 static NSMutableDictionary<NSString *, id> *sg_kept;
 static NSMutableDictionary<NSString *, NSMutableArray *> *sg_waiting;
 static NSMutableSet<NSString *> *sg_missing;
-static NSMutableDictionary<NSString *, NSString *> *sg_credits;
+static SGLRU<NSString *, NSString *> *sg_credits;
 // Spotify's own has_lyrics per track, as its metadata said. The player's metadata is read many
-// times a second while a list scrolls, so a value already noted costs one lookup and no write.
+// times a second while a list scrolls, so a value already noted costs one lookup and no write. A dictionary, not
+// an NSCache: the metadata hook notes a track again only after SGLyricsNotesEmptied, which a silent
+// eviction would never call.
 static NSMutableDictionary<NSString *, NSNumber *> *sg_spotifyHas;
 static const NSUInteger kNotedTracks = 200;
 
@@ -312,7 +342,7 @@ static void setUp(void) {
         sg_kept = [NSMutableDictionary dictionary];
         sg_waiting = [NSMutableDictionary dictionary];
         sg_missing = [NSMutableSet set];
-        sg_credits = [NSMutableDictionary dictionary];
+        sg_credits = [[SGLRU alloc] initWithLimit:kKeptTracks];
         sg_spotifyHas = [NSMutableDictionary dictionary];
     });
 }
@@ -391,10 +421,11 @@ void SGLyricsOpenCreditLinks(NSArray<SGLyricsLink *> *links, UIView *from) {
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.sourceView = from;
     sheet.popoverPresentationController.sourceRect = from.bounds;
+    // Over the player and the lyrics page, which are dark whatever the system's appearance.
+    SGPresentDark(sheet);
     [SGTopController() presentViewController:sheet animated:YES completion:nil];
 }
 
-// One walk down the order for one track.
 @interface SGLyricsWalk : NSObject
 @property (nonatomic, copy) NSArray<NSString *> *order;
 @property (nonatomic) NSUInteger index;
@@ -435,7 +466,8 @@ static void finish(SGLyricsWalk *walk) {
     // An answer every source had its say in. One found while a request failed or a source went unasked may
     // be the lesser one: it neither replaces saved lyrics nor is saved, to stand on disk until it expired.
     BOOL sure = lyrics && everyoneAsked && !failed;
-    if (walk.expired && !sure) {
+    // A pick's answer, or the user's own file for the track, is what the walk was for: saved lyrics never stand over it.
+    if (walk.expired && !sure && !walk.pickedAnswered) {
         SGLog(@"lyrics: %@ keeps its saved lyrics, the sources asked again had nothing sure", trackID);
         lyrics = walk.expired;
         noteCredit(lyrics);
@@ -453,7 +485,7 @@ static void finish(SGLyricsWalk *walk) {
     } else if (lyrics || (everyoneAsked && !failed) || merged.instrumental) {
         // With a pick whose request failed, the walk's answer is kept, but not as the pick's: it weighs
         // against Spotify's own lines as any walk's does, and the next walk asks the pick first again.
-        if (sg_kept.count >= kKeptTracks) [sg_kept removeAllObjects];
+        if (sg_kept.count >= kKeptTracks) emptyKeepingPlaying(sg_kept);
         sg_kept[trackID] = lyrics ?: NSNull.null;
         if (!lyrics) {
             @synchronized (sg_missing) { [sg_missing addObject:trackID]; }
@@ -523,7 +555,9 @@ static void step(SGLyricsWalk *walk) {
         step(walk);
         return;
     }
-    if (provider.needsName && !named(query)) {
+    // The user's own file for the track is found by the track's id, so a link needs no name.
+    BOOL ownFile = [provider.key isEqualToString:SGImportedLRCKey] && SGImportedLyricsLinkFor(query.trackID);
+    if (provider.needsName && !named(query) && !ownFile) {
         [walk.passedOver addObject:provider.key];
         step(walk);
         return;
@@ -549,10 +583,12 @@ static void step(SGLyricsWalk *walk) {
         // The user's own timed file is the answer too: Prefer word-by-word timing looks past the sources' line timing,
         // not past lyrics the user imported for the song (#111). Below a source as finely timed, the order still wins.
         BOOL imported = fresh.synced && [provider.key isEqualToString:SGImportedLRCKey] && betterLines(merged, fresh);
-        if (fresh.karaokeLines.count && (pick || imported)) {
+        // A file linked to the track, or naming it by its Spotify id, stands over everything as a pick does.
+        BOOL linked = fresh.linked && [provider.key isEqualToString:SGImportedLRCKey];
+        if (fresh.karaokeLines.count && (pick || linked || imported)) {
             if (!fresh.provider) fresh.provider = provider.name;
             walk.merged = fresh;
-            walk.pickedAnswered = pick;
+            walk.pickedAnswered = pick || linked;
             finish(walk);
             return;
         }
@@ -595,6 +631,11 @@ static void startWalk(NSString *trackID, SGLyricsQuery *query) {
     } else if (chosen) {
         SGLyricsDropChoice(trackID, chosen);
         chosen = nil;
+    }
+    // The user's own file for the track is asked next, wherever the order has it: it wins over every source.
+    if (![chosen isEqualToString:SGImportedLRCKey] && [order containsObject:SGImportedLRCKey] && SGImportedLyricsLinkFor(trackID)) {
+        [order removeObject:SGImportedLRCKey];
+        [order insertObject:SGImportedLRCKey atIndex:chosen ? 1 : 0];
     }
     SGLyricsWalk *walk = [SGLyricsWalk new];
     walk.order = order;
@@ -694,13 +735,20 @@ NSInteger SGLyricsSpotifyHas(NSString *trackID) {
     }
 }
 
+static _Atomic unsigned sg_notesEpoch;
+unsigned SGLyricsNotesEpoch(void) { return atomic_load_explicit(&sg_notesEpoch, memory_order_relaxed); }
+void SGLyricsNotesEmptied(void) { atomic_fetch_add_explicit(&sg_notesEpoch, 1, memory_order_relaxed); }
+
 void SGLyricsNoteSpotifyHas(NSString *trackID, BOOL has) {
     setUp();
     if (!trackID.length) return;
     @synchronized (sg_spotifyHas) {
         NSNumber *noted = sg_spotifyHas[trackID];
         if (noted && noted.boolValue == has) return;
-        if (sg_spotifyHas.count >= kNotedTracks) [sg_spotifyHas removeAllObjects];
+        if (sg_spotifyHas.count >= kNotedTracks) {
+            emptyKeepingPlaying(sg_spotifyHas);
+            SGLyricsNotesEmptied();
+        }
         sg_spotifyHas[trackID] = @(has);
     }
 }
@@ -728,10 +776,16 @@ __attribute__((constructor)) static void registerForcer(void) {
 
 #pragma mark - the language of translations
 
+// Built once: SGLyricsTranslationLanguage reads it for every lyric line the lock screen shows.
 NSArray<NSString *> *SGLyricsTranslationLanguages(void) {
-    return @[@"", @"ar", @"zh-Hans", @"zh-Hant", @"cs", @"da", @"nl", @"en", @"fi", @"fr", @"de", @"el", @"he",
-             @"hi", @"hu", @"id", @"it", @"ja", @"ko", @"nb", @"pl", @"pt", @"ro", @"ru", @"sk", @"es", @"sv",
-             @"th", @"tr", @"uk", @"vi"];
+    static NSArray<NSString *> *tags;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tags = @[@"", @"ar", @"zh-Hans", @"zh-Hant", @"cs", @"da", @"nl", @"en", @"fi", @"fr", @"de", @"el", @"he",
+                 @"hi", @"hu", @"id", @"it", @"ja", @"ko", @"nb", @"pl", @"pt", @"ro", @"ru", @"sk", @"es", @"sv",
+                 @"th", @"tr", @"uk", @"vi"];
+    });
+    return tags;
 }
 
 NSArray<NSString *> *SGLyricsTranslationLanguageNames(void) {
@@ -751,16 +805,13 @@ NSString *SGLyricsTranslationLanguage(void) {
 
 NSString *SGLyricsCreditFor(NSString *trackID) {
     setUp();
-    @synchronized (sg_credits) { return trackID ? sg_credits[trackID] : nil; }
+    return trackID ? [sg_credits objectForKey:trackID] : nil;
 }
 
 void SGLyricsSetCredit(NSString *trackID, NSString *name) {
     setUp();
     if (!trackID.length) return;
-    @synchronized (sg_credits) {
-        if (sg_credits.count >= kKeptTracks) [sg_credits removeAllObjects];
-        sg_credits[trackID] = name ?: @"Spotify";
-    }
+    [sg_credits setObject:name ?: @"Spotify" forKey:trackID];
 }
 
 // Once, at launch: the keys Musixmatch owned alone become an order, so the Lyrics page opens on what
@@ -809,7 +860,7 @@ void SGLyricsKeepChosen(NSString *trackID, SGLyricsResult *result) {
     }
     noteCredit(result);
     result.picked = YES;
-    if (sg_kept.count >= kKeptTracks) [sg_kept removeAllObjects];
+    if (sg_kept.count >= kKeptTracks) emptyKeepingPlaying(sg_kept);
     sg_kept[trackID] = result;
     @synchronized (sg_missing) { [sg_missing removeObject:trackID]; }
 }

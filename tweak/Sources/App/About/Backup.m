@@ -9,18 +9,9 @@
 #import "Redesigned/Player/Player.h"
 
 // Every key under the prefix travels, the way the reset sweeps them, so a new switch needs nothing
-// here. What is left out belongs to this install rather than to its user's choices.
+// here. What is left out belongs to this install rather than to its user's choices (SGPrefsKeyIsInstallState).
 static BOOL isSetting(NSString *key) {
-    if (![key hasPrefix:@"spotifyglass."]) return NO;
-    for (NSString *local in @[@"spotifyglass.adblock.counts", @"spotifyglass.privacy.counts",
-                              @"spotifyglass.sponsorblock.skipCount", @"spotifyglass.sponsorblock.timeSaved",
-                              @"spotifyglass.update.", @"spotifyglass.signing.", @"spotifyglass.onboarding.",
-                              @"spotifyglass.navbar.stock", @"spotifyglass.redesign.navbar.stock",
-                              @"spotifyglass.automix.saved", @"spotifyglass.lossless.savedQuality",
-                              @"spotifyglass.liveActivity.startedAt"]) {
-        if ([key hasPrefix:local]) return NO;
-    }
-    return YES;
+    return [key hasPrefix:@"spotifyglass."] && !SGPrefsKeyIsInstallState(key);
 }
 
 static NSDictionary *storedDefaults(void) {
@@ -48,13 +39,10 @@ void SGExportSettings(void) {
     NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"spotifyglass-settings.json"]];
     [data writeToURL:url atomically:YES];
 
-    UIViewController *top = SGTopController();
-    UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-    sheet.popoverPresentationController.sourceView = top.view;
-    [top presentViewController:sheet animated:YES completion:nil];
+    SGShareFile(url, nil);
 }
 
-void SGShareDiagnostics(void) {
+NSURL *SGWriteDiagnosticsFile(void) {
     NSMutableString *text = [NSMutableString string];
     struct utsname machine;
     uname(&machine);
@@ -91,11 +79,16 @@ void SGShareDiagnostics(void) {
     [text appendFormat:@"\n\n== config Spotify's server last sent\n%@", config ?: @"(none yet: Spoof Premium is off, or no fetch so far)\n"];
 
     NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"vitrine-diagnostics.txt"]];
-    [text writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    UIViewController *top = SGTopController();
-    UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-    sheet.popoverPresentationController.sourceView = top.view;
-    [top presentViewController:sheet animated:YES completion:nil];
+    return [text writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:nil] ? url : nil;
+}
+
+void SGShareDiagnostics(void) {
+    NSURL *url = SGWriteDiagnosticsFile();
+    if (!url) {
+        showAlert(@"Share diagnostics", @"The diagnostics file could not be written.", nil);
+        return;
+    }
+    SGShareFile(url, nil);
 }
 
 static Class kindOf(id value) {

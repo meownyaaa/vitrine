@@ -7,6 +7,19 @@
 // The follow state comes from a mock of Spotify's collection platform under its real class and selector
 // names: `none` at once, or in `late` a second in; Following, as saved, after the tap made at 2.5 s.
 #import <UIKit/UIKit.h>
+#import "Redesigned/Kit/SGRHeaderInfo.h"
+#include <assert.h>
+
+static NSUInteger downloadPickerCalls, shuffleCalls, playCalls, followCalls;
+static NSString *downloadArtistURI, *downloadArtistName;
+static __weak UIViewController *downloadPresenter;
+
+__attribute__((visibility("default"))) void SAPShowArtistDownloads(NSString *uri, NSString *name, UIViewController *presenter) {
+    downloadPickerCalls++;
+    downloadArtistURI = [uri copy];
+    downloadArtistName = [name copy];
+    downloadPresenter = presenter;
+}
 
 #pragma mark - Spotify's classes, by name
 
@@ -115,7 +128,11 @@ static SPTCollectionPlatformImplementation *sgh_platform;
 // The page's controller, which Spotify's answer spt_pageURI with the artist's URI.
 @interface MockArtistPageController : UIViewController @end
 @implementation MockArtistPageController
-- (NSURL *)spt_pageURI { return [NSURL URLWithString:@"spotify:artist:7n2wHs1TKAczGzO7Dd2rGr"]; }
+- (NSURL *)spt_pageURI {
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"fallback-uri"]) return nil;
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"conflicting-uri"]) return [NSURL URLWithString:@"spotify:artist:0000000000000000000000"];
+    return [NSURL URLWithString:@"spotify:artist:7n2wHs1TKAczGzO7Dd2rGr"];
+}
 @end
 
 // Encore's image view, the one every picture Spotify loads arrives in (01.txt:48). Its name is the point of
@@ -272,7 +289,6 @@ static NSArray<NSArray *> *musicList(void) {
     scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     UIView *stack = box(scroll, UIView.class, CGRectMake(0, 0, W, 3000), nil);
 
-    // the header, 568pt with the headline
     UIView *container = box(stack, MockTemplateKitHeaderContainer.class, CGRectMake(0, 0, W, 568), nil);
     UIView *element = box(container, UIView.class, collapsed ? CGRectMake(0, 468, W, 100) : container.bounds, nil);
     UIView *header = box(element, _TtC35CreativeWorkPlatform_ImageHeaderKit15ImageHeaderView.class, element.bounds, nil);
@@ -306,9 +322,12 @@ static NSArray<NSArray *> *musicList(void) {
     if (late) follow.accessibilityLabel = nil;
     [(UIControl *)follow addTarget:self action:@selector(toggleFollow:) forControlEvents:UIControlEventTouchUpInside];
     glyph(box(row, MockButton.class, CGRectMake(148, 0, 48, 48), @"Components.UI.ContextMenuButton-7n2wHs1TKAczGzO7Dd2rGr"), @"ellipsis", 12);
-    glyph(box(row, MockButton.class, CGRectMake(278, 0, 48, 48), @"Components.UI.ShuffleButton"), @"shuffle", 12);
+    UIControl *shuffle = (UIControl *)box(row, MockButton.class, CGRectMake(278, 0, 48, 48), @"Components.UI.ShuffleButton");
+    [shuffle addTarget:self action:@selector(tapShuffle:) forControlEvents:UIControlEventTouchUpInside];
+    glyph(shuffle, @"shuffle", 12);
     UIView *play = box(row, _TtC28EncoreConsumerMobile_BaseKit14PlayButtonView.class, CGRectMake(334, 0, 48, 48), @"header-play-button");
     UIControl *condensed = (UIControl *)box(play, MockButton.class, play.bounds, nil);
+    [condensed addTarget:self action:@selector(tapPlay:) forControlEvents:UIControlEventTouchUpInside];
     condensed.accessibilityLabel = @"Play";
     UIImageView *disc = glyph(condensed, @"play.fill", 0);
     disc.contentMode = UIViewContentModeCenter;
@@ -329,7 +348,6 @@ static NSArray<NSArray *> *musicList(void) {
     UILabel *barName = label(bar, CGRectMake(80, 62, 242, 20), @"Shawn Mendes", 13, UIColor.whiteColor, @"Encore.Label");
     barName.textAlignment = NSTextAlignmentCenter;
 
-    // the tabs and, under them, the Music list
     UIView *tabs = box(stack, UIView.class, CGRectMake(0, 568, W, 2400), @"PCFFTabLayoutViewController.tabsViewAccessibilityID");
     UIView *strip = box(tabs, UIView.class, CGRectMake(0, 0, W, 44), @"Components.UI.TabsSectionHeading");
     for (int i = 0; i < 3; i++) {
@@ -407,7 +425,7 @@ static NSArray<NSArray *> *musicList(void) {
                 UIView *v = queue.firstObject;
                 [queue removeObjectAtIndex:0];
                 [queue addObjectsFromArray:v.subviews];
-                if (![NSStringFromClass(v.class) isEqualToString:@"SGRMirrorButton"] || v.frame.origin.x < 200) continue;
+                if (![v.accessibilityIdentifier isEqualToString:@"Vitrine.Artist.Follow"]) continue;
                 tapped = (UIControl *)v;
                 NSMutableArray *drawn = [NSMutableArray array];
                 for (UIView *sub in v.subviews) {
@@ -426,6 +444,64 @@ static NSArray<NSArray *> *musicList(void) {
             }
             NSLog(@"[harness] follow at %.1fs: %@", when.doubleValue, [lines componentsJoinedByString:@" | "]);
             if (when.doubleValue == 2.5) [tapped sendActionsForControlEvents:UIControlEventTouchUpInside];
+        });
+    }
+
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"verify-actions"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:container];
+            SGRHeaderInfo *info = nil;
+            while (queue.count && !info) {
+                UIView *view = queue.firstObject;
+                [queue removeObjectAtIndex:0];
+                if ([view isKindOfClass:SGRHeaderInfo.class]) info = (id)view;
+                [queue addObjectsFromArray:view.subviews];
+            }
+            assert(info);
+            UIControl *download = [info valueForKey:@"_artistDownload"];
+            UIControl *mirroredFollow = [info valueForKey:@"_trailing"];
+            UIControl *mirroredPlay = [info valueForKey:@"_roundPlay"];
+            UIControl *infoButton = [info valueForKey:@"_info"];
+            BOOL conflict = [NSProcessInfo.processInfo.arguments containsObject:@"conflicting-uri"];
+            assert(conflict ? (!download || download.hidden) : download.window != nil && !download.hidden);
+            if (!conflict) {
+                [download sendActionsForControlEvents:UIControlEventTouchUpInside];
+                assert(downloadPickerCalls == 1);
+                assert([downloadArtistURI isEqualToString:@"spotify:artist:7n2wHs1TKAczGzO7Dd2rGr"]);
+                assert([downloadArtistName isEqualToString:NSProcessInfo.processInfo.environment[@"HARNESS_ARTIST"] ?: @"Shawn Mendes"]);
+                assert(downloadPresenter == root);
+            } else {
+                [download sendActionsForControlEvents:UIControlEventTouchUpInside];
+                assert(downloadPickerCalls == 0);
+            }
+            assert([[mirroredFollow valueForKey:@"_stateShown"] integerValue] == ((sgh_platform.stateProvider.raw & 1) != 0));
+            NSUInteger followsBefore = followCalls;
+            [mirroredPlay sendActionsForControlEvents:UIControlEventTouchUpInside];
+            [mirroredFollow sendActionsForControlEvents:UIControlEventTouchUpInside];
+            assert(shuffleCalls == 0 && playCalls == 1 && followCalls == followsBefore + 1);
+            CGRect original = info.frame;
+            for (NSNumber *width in (conflict ? @[] : @[@402, @320, @260])) {
+                info.frame = CGRectMake(original.origin.x, original.origin.y, width.doubleValue, original.size.height);
+                [info setNeedsLayout];
+                [info layoutIfNeeded];
+                assert(CGRectGetMinX(infoButton.frame) >= 0);
+                assert(CGRectGetMaxX(infoButton.frame) <= CGRectGetMinX(mirroredPlay.frame));
+                assert(CGRectGetMaxX(mirroredPlay.frame) <= CGRectGetMinX(mirroredFollow.frame));
+                assert(CGRectGetMaxX(mirroredFollow.frame) <= CGRectGetMinX(download.frame));
+                assert(CGRectGetMaxX(download.frame) <= width.doubleValue);
+            }
+            info.frame = original;
+            [info setNeedsLayout];
+            [info layoutIfNeeded];
+            SGRHeaderInfo *legacy = [[SGRHeaderInfo alloc] initWithFrame:CGRectMake(0, 0, 402, 240)];
+            [legacy showShuffle:shuffle play:play trailing:follow trailingFallback:nil playColor:UIColor.whiteColor];
+            [legacy layoutIfNeeded];
+            UIView *legacyPlay = [legacy valueForKey:@"_play"];
+            assert(fabs(CGRectGetMidX(legacyPlay.frame) - 201) < 0.5);
+            NSString *result = @"PASS: artist Info/Play/Follow/Download row, exact URI/name/presenter, native actions and identity conflict guard; legacy centered Play preserved\n";
+            NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+            [result writeToURL:[documents URLByAppendingPathComponent:@"artist-actions-result.log"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            NSLog(@"[harness] %@", result);
         });
     }
 
@@ -474,6 +550,7 @@ static NSArray<NSArray *> *musicList(void) {
 
 // Spotify's Follow turns into Following, which the redesign's word has to follow.
 - (void)toggleFollow:(UIControl *)follow {
+    followCalls++;
     UILabel *word = nil;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:follow];
     while (queue.count && !word) {
@@ -487,6 +564,9 @@ static NSArray<NSArray *> *musicList(void) {
     [sgh_platform.stateProvider push:[word.text isEqualToString:@"Following"] ? 1 : 4];
     NSLog(@"[harness] Spotify's Follow fired, now \"%@\"", word.text);
 }
+
+- (void)tapShuffle:(UIControl *)control { shuffleCalls++; }
+- (void)tapPlay:(UIControl *)control { playCalls++; }
 
 @end
 

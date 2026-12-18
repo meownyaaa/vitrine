@@ -20,9 +20,6 @@
 // The block is drawn from its own measures and type (below), not from the redesign's Kit, so it sits on
 // Spotify's sheet under either look.
 //
-// The block keeps whether it was open for the rest of the session; speed and pitch last until Spotify
-// quits.
-//
 // Under the redesign, with the player's background Fluid or Animated, a row under the block switches
 // Animated artwork (SpeedPitch.h), which the redesign's PlayerMotion.x defines.
 //
@@ -314,7 +311,6 @@ static void placeTick(UISlider *slider) {
     _follows.frame = CGRectMake(width - side - toggle.width, y + (kSwitchRowHeight - toggle.height) / 2, toggle.width, toggle.height);
     _followsName.frame = CGRectMake(side, y, CGRectGetMinX(_follows.frame) - side - kGrid, kSwitchRowHeight);
 
-    // Under the panel while it is open, under the row while it is closed.
     _animatedRow.frame = CGRectMake(0, sg_open ? CGRectGetMaxY(_panel.frame) : kRowHeight, width, kRowHeight);
     _animatedIcon.frame = _icon.frame;
     toggle = [_animated sizeThatFits:CGSizeZero];
@@ -769,9 +765,8 @@ static void install(UIViewController *menu) {
     UIView *row = ((UIViewController *)self).viewIfLoaded;
     static __weak UIView *watched;
     if (watched && [watched isDescendantOfView:row]) return;
-    __block UIView *more = nil;
-    SGForEachView(row, ^(UIView *view) {
-        if (!more && [view.accessibilityIdentifier isEqualToString:@"Context menu"]) more = view;
+    UIView *more = SGFirstView(row, ^BOOL(UIView *view) {
+        return [view.accessibilityIdentifier isEqualToString:@"Context menu"];
     });
     watchMoreButton(more);
     if (more) watched = more;

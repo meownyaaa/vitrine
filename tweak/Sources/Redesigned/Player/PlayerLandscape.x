@@ -15,7 +15,9 @@
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Redesigned/Lyrics/SGRKaraokeView.h"
+#import "Shared/Haptics/Haptics.h"
 #import "Shared/Lyrics/Lyrics.h"
+#import "Shared/Player/PlayerEvents.h"
 #import "Shared/Player/PlayerState.h"
 #import "Player.h"
 
@@ -28,6 +30,11 @@ static UIWindow *sg_window;
 // Shut from the screen: turning the phone again does not reopen it until it has stood upright.
 static BOOL sg_shut;
 
+// Opaque once shown: the player under it holds its lines, field and visualizer still until it goes.
+static void coverWith(UIWindow *window) {
+    if (window && window == sg_window && window.alpha >= 1) SGRSetCoveringWindow(window);
+}
+
 #pragma mark - the screen
 
 @interface SGRLandscapeLyricsController : UIViewController <SGPlayerStateObserver>
@@ -39,6 +46,7 @@ static BOOL sg_shut;
     SGMarqueeLabel *_title, *_artist;
     UIStackView *_controls;
     UIButton *_play, *_close;
+    NSString *_playSymbol;           // the glyph _play shows, so a state that changes nothing swaps nothing
     UIView *_stage;   // the lines' own view: the karaoke view dims every sibling it has
     SGRKaraokeView *_lyrics;
     NSTimer *_rest;
@@ -60,11 +68,16 @@ static BOOL sg_shut;
     return YES;
 }
 
+// The weight the portrait player's glyphs have (SGRGlyphButton).
+static UIImage *controlImage(NSString *symbol, CGFloat size) {
+    return [UIImage systemImageNamed:symbol withConfiguration:
+        [UIImageSymbolConfiguration configurationWithPointSize:size weight:UIImageSymbolWeightRegular]];
+}
+
 // A glyph in a 44pt square, so the touch is as large as the default control whatever the glyph's size.
 static UIButton *controlButton(NSString *symbol, CGFloat size, NSString *label, SEL action, id target) {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    [button setImage:[UIImage systemImageNamed:symbol withConfiguration:
-        [UIImageSymbolConfiguration configurationWithPointSize:size weight:UIImageSymbolWeightBold]] forState:UIControlStateNormal];
+    [button setImage:controlImage(symbol, size) forState:UIControlStateNormal];
     button.tintColor = UIColor.whiteColor;
     button.accessibilityLabel = label;
     [button addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
@@ -82,6 +95,7 @@ static UIButton *controlButton(NSString *symbol, CGFloat size, NSString *label, 
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {
     [super traitCollectionDidChange:previous];
     [self applyFonts];
+    _artist.textColor = SGRSecondary();
     [self.view setNeedsLayout];
 }
 
@@ -112,11 +126,10 @@ static UIButton *controlButton(NSString *symbol, CGFloat size, NSString *label, 
     _cover.image = art;
     [self.view addSubview:_cover];
 
-    // A title or artist too long for the column scrolls, as the player's own do.
     _title = [SGMarqueeLabel new];
     _title.textColor = UIColor.whiteColor;
     _artist = [SGMarqueeLabel new];
-    _artist.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+    _artist.textColor = SGRSecondary();
     [self applyFonts];
     [self.view addSubview:_title];
     [self.view addSubview:_artist];
@@ -124,7 +137,8 @@ static UIButton *controlButton(NSString *symbol, CGFloat size, NSString *label, 
     _close = controlButton(@"arrow.down.right.and.arrow.up.left", 17, @"Exit full screen", @selector(turnBack), self);
     [self.view addSubview:_close];
 
-    _play = controlButton(@"pause.fill", 30, @"Pause", @selector(togglePlay), self);
+    _playSymbol = @"pause.fill";
+    _play = controlButton(_playSymbol, 30, @"Pause", @selector(togglePlay), self);
     _controls = [[UIStackView alloc] initWithArrangedSubviews:@[
         controlButton(@"backward.fill", 24, @"Previous track", @selector(previous), self), _play,
         controlButton(@"forward.fill", 24, @"Next track", @selector(next), self),
@@ -210,7 +224,9 @@ static UIButton *controlButton(NSString *symbol, CGFloat size, NSString *label, 
     if (!window || window != sg_window || size.width <= size.height) return;
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
         window.alpha = 1;
-    } completion:nil];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        coverWith(window);
+    }];
 }
 
 - (void)artworkChanged {
@@ -260,14 +276,29 @@ static UIButton *controlButton(NSString *symbol, CGFloat size, NSString *label, 
     [self updateBare:NO];
     _title.text = state.track.trackTitle;
     _artist.text = state.track.artistName;
-    [_play setImage:[UIImage systemImageNamed:state.isPaused ? @"play.fill" : @"pause.fill" withConfiguration:
-        [UIImageSymbolConfiguration configurationWithPointSize:30 weight:UIImageSymbolWeightBold]] forState:UIControlStateNormal];
+    [self showPlaySymbol:state.isPaused ? @"play.fill" : @"pause.fill"];
     _play.accessibilityLabel = state.isPaused ? @"Play" : @"Pause";
     _field.motionHeld = state.isPaused;
     // A pause brings the controls back and keeps them; playing again, from here or anywhere, starts the
     // clock. The tap on the play button cannot: the state saying so arrives a beat after it.
     if (state.isPaused) [self setControlsShown:YES];
     else if (!_rest && !_shield.superview) [self restartRest];
+}
+
+// One glyph replaces the other in place, as SGRGlyphView swaps the portrait player's, and at once under Reduce
+// Motion. The button has no transition of its own, so its image view is given the new glyph first, and the button
+// is set to the same image after it, so the image it keeps for its state agrees with what is shown.
+- (void)showPlaySymbol:(NSString *)symbol {
+    if ([symbol isEqualToString:_playSymbol]) return;
+    _playSymbol = symbol;
+    UIImage *image = controlImage(symbol, 30);
+    if (@available(iOS 17.0, *)) {
+        UIImageView *imageView = _play.imageView;
+        if (image && imageView && _play.window && !SGRReduceMotion())
+            // Twice UIKit's pace: a control's glyph answers a tap, and the default replace lingers.
+            [imageView setSymbolImage:image withContentTransition:[NSSymbolReplaceContentTransition transition] options:[NSSymbolEffectOptions optionsWithSpeed:2]];
+    }
+    [_play setImage:image forState:UIControlStateNormal];
 }
 
 #pragma mark - controls
@@ -277,19 +308,24 @@ static UIButton *controlButton(NSString *symbol, CGFloat size, NSString *label, 
     return [player conformsToProtocol:@protocol(SPTPlayer)] || [player respondsToSelector:@selector(pause:)] ? player : nil;
 }
 
+// These buttons carry no identifier of Spotify's for ControlHaptics.x to know them by, so they play their own tap.
 - (void)togglePlay {
     id<SPTPlayer> player = self.player;
-    if (SGPlayerState().isPaused) [player resume:nil];
+    BOOL paused = SGPlayerState().isPaused;
+    SGPlayFeedback(paused ? SGFeedbackPlay : SGFeedbackPause);
+    if (paused) [player resume:nil];
     else [player pause:nil];
     [self restartRest];
 }
 
 - (void)previous {
+    SGPlayFeedback(SGFeedbackSkip);
     [self.player skipToPreviousTrackWithOptions:nil];
     [self restartRest];
 }
 
 - (void)next {
+    SGPlayFeedback(SGFeedbackSkip);
     [self.player skipToNextTrackWithOptions:nil];
     [self restartRest];
 }
@@ -375,18 +411,17 @@ static void answerForOrientations(void) {
 
 // A landscape window still clear when no turn is coming to fade it in.
 static void reveal(UIWindow *window) {
-    if (window && window == sg_window && window.alpha < 1) SGRAnimate(SGRMotionFade, ^{ window.alpha = 1; }, nil);
+    if (!window || window != sg_window || window.alpha >= 1) return;
+    SGRAnimate(SGRMotionFade, ^{ window.alpha = 1; }, ^(BOOL finished) { coverWith(window); });
 }
 
 static void requestOrientations(UIWindowScene *scene, UIInterfaceOrientationMask mask) {
     __weak UIWindow *window = sg_window;
-    if (@available(iOS 16.0, *)) {
-        UIWindowSceneGeometryPreferencesIOS *preferences = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
-        [scene requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError *error) {
-            SGLog(@"redesign player: the scene did not turn: %@", error.localizedDescription);
-            dispatch_async(dispatch_get_main_queue(), ^{ reveal(window); });
-        }];
-    }
+    UIWindowSceneGeometryPreferencesIOS *preferences = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
+    [scene requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError *error) {
+        SGLog(@"redesign player: the scene did not turn: %@", error.localizedDescription);
+        dispatch_async(dispatch_get_main_queue(), ^{ reveal(window); });
+    }];
 }
 
 void SGRPlayerLandscapeLinesChanged(void) {
@@ -412,15 +447,18 @@ void SGRPlayerShowLandscape(BOOL show) {
     } else if (!show && sg_window) {
         UIWindow *window = sg_window;
         sg_window = nil;
+        SGRSetCoveringWindow(nil);
         window.userInteractionEnabled = NO;
         // A sheet up over the lines (a line's meanings) goes with them, or it would be left on a hidden window.
         [window.rootViewController dismissViewControllerAnimated:NO completion:nil];
-        if (@available(iOS 16.0, *)) [window.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+        [window.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
         requestOrientations(scene, UIInterfaceOrientationMaskPortrait);
         // Faded out as the scene turns back; the player is key again once it is gone, unless the lines came
         // back meanwhile.
         SGRAnimate(SGRMotionFade, ^{ window.alpha = 0; }, ^(BOOL finished) {
             window.hidden = YES;
+            // The screen goes with the window, and its lines' display link with it.
+            window.rootViewController = nil;
             if (sg_window) return;
             for (UIWindow *other in scene.windows) {
                 if (other != window && !other.hidden && other.windowLevel == UIWindowLevelNormal) {
@@ -436,7 +474,7 @@ void SGRPlayerShowLandscape(BOOL show) {
 static void orientationChanged(void) {
     UIDeviceOrientation orientation = UIDevice.currentDevice.orientation;
     if (UIDeviceOrientationIsLandscape(orientation)) {
-        if (!sg_shut && SGEnabled(SGRKeyLyricsLandscape) && SGRPlayerLyricsOpen()) SGRPlayerShowLandscape(YES);
+        if (!sg_shut && SGEnabled(SGRKeyLyricsLandscape) && SGPlayerIsOpen() && SGRPlayerLyricsOpen()) SGRPlayerShowLandscape(YES);
     } else if (orientation == UIDeviceOrientationPortrait) {
         sg_shut = NO;
         SGRPlayerShowLandscape(NO);
@@ -448,6 +486,9 @@ static void orientationChanged(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [UIDevice.currentDevice beginGeneratingDeviceOrientationNotifications];
         [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceOrientationDidChangeNotification object:nil queue:nil
-                                                    usingBlock:^(NSNotification *note) { orientationChanged(); }];
+                                                    usingBlock:^(NSNotification *note) {
+            if (NSThread.isMainThread) orientationChanged();
+            else dispatch_async(dispatch_get_main_queue(), ^{ orientationChanged(); });
+        }];
     });
 }

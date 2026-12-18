@@ -1,10 +1,8 @@
-// The sleep timer (SleepTimer.h): a check four times a second while one is set, which fades the gain over
-// the last seconds (the Fade out choice) and pauses once it is up.
-//
 // The end of the album is read from the player's tracks to come: SPTPlayerTrack's provider (a property
 // with its own ivar in the binary, beside albumURI and contextSource) and the metadata keys is_queued and
 // autoplay.is_autoplay (strings in the binary) tell a track queued by hand or picked by autoplay from one
 // of the album or playlist. What they read on a real queue is logged once each time the mode is set.
+// The tracks to come are read only up to spotify:delimiter, the end of the context (issue #216).
 #import "Core/SGLog.h"
 #import "Core/SGPrefs.h"
 #import "Headers/SPTPlayer.h"
@@ -31,6 +29,8 @@ static NSString *sg_track, *sg_context;
 static NSTimer *sg_timer;
 // Whether this timer's fade has started, so the log says so once.
 static BOOL sg_fading;
+// The gain this timer last set, -1 before its first check, which always sets it.
+static float sg_gainSet = -1;
 
 NSArray<NSString *> *SGSleepTimerFadeNames(void) {
     return @[@"Off", @"10 s", @"30 s", @"1 minute", @"2 minutes"];
@@ -82,6 +82,10 @@ BOOL SGSleepTimerOnLastOfContext(SPTPlayerState *state) {
     id future = [state respondsToSelector:@selector(future)] ? state.future : nil;
     SPTPlayerTrack *next = nil;
     for (id track in [future isKindOfClass:NSArray.class] ? future : @[]) {
+        // The core ends the context with spotify:delimiter (provider context) and may list the album again past it
+        // as stand-ins for its next round (docs/tweaks.md, the DJ's queue), so nothing past it is still to come.
+        if ([track isKindOfClass:NSClassFromString(@"SPTPlayerTrack")]
+            && [SGURIString([(SPTPlayerTrack *)track URI]) isEqualToString:@"spotify:delimiter"]) break;
         if (isContextTrack(track)) { next = track; break; }
     }
     if (!next) return YES;
@@ -110,6 +114,7 @@ static void stopChecking(void) {
     sg_track = nil;
     sg_context = nil;
     sg_fading = NO;
+    sg_gainSet = -1;
 }
 
 // Seconds until the pause, or -1 when it is not in sight yet (a track whose length is not known, or the
@@ -132,6 +137,15 @@ static NSTimeInterval secondsLeft(SPTPlayerState *state) {
     }
 }
 
+// The fastest the speed goes: the speed menu's most, and the hold on the cover.
+static const double kFastest = 2;
+
+void SGSleepTimerPutOff(NSTimer *timer, NSTimeInterval left, NSTimeInterval fade, BOOL ofTrack) {
+    if (left >= 0 && left - fade <= 1) return;
+    NSTimeInterval wait = left < 0 ? 5 : MIN((left - fade - 0.5) / (ofTrack ? kFastest : 1), 5);
+    timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:wait];
+}
+
 static void check(void) {
     if (sg_mode == SGSleepTimerOff) return;
     id<SPTPlayer> player = SGKaraokePlayer();
@@ -149,7 +163,11 @@ static void check(void) {
             SGLog(@"sleep timer: fading over %.0f s, %.1f s left (mode %ld, track %.1f s, at %ld ms)", fade, left, (long)sg_mode,
                   duration, (long)SGKaraokePositionMs());
         }
-        SGPlayerSetGain(gain);
+        if (gain != sg_gainSet) {
+            sg_gainSet = gain;
+            SGPlayerSetGain(gain);
+        }
+        SGSleepTimerPutOff(sg_timer, left, fade, sg_mode != SGSleepTimerAtTime);
         return;
     }
     SGSleepTimerMode mode = sg_mode;
@@ -179,7 +197,21 @@ static void logQueue(SPTPlayerState *state) {
           [seen componentsJoinedByString:@"; "]);
 }
 
+@interface SGSleepTimerWake : NSObject <SGPlayerStateObserver>
+@end
+
+@implementation SGSleepTimerWake
+- (void)playerStateDidChange:(SPTPlayerState *)state {
+}
+// A seek, a skip or a pause moves the end of a track: a check put off for later comes now.
+- (void)playerStateDidReport:(SPTPlayerState *)state {
+    if (sg_mode != SGSleepTimerAtTime && sg_timer.fireDate.timeIntervalSinceNow > kCheckEvery) sg_timer.fireDate = NSDate.date;
+}
+@end
+
 void SGSetSleepTimer(SGSleepTimerMode mode, NSTimeInterval seconds) {
+    static SGSleepTimerWake *wake;   // the observers are held weakly
+    if (!wake) SGAddPlayerStateObserver(wake = [SGSleepTimerWake new]);
     stopChecking();
     if (mode == SGSleepTimerOff || (mode == SGSleepTimerAtTime && seconds <= 0)) {
         SGPlayerSetGain(1);
@@ -193,6 +225,7 @@ void SGSetSleepTimer(SGSleepTimerMode mode, NSTimeInterval seconds) {
     if (mode == SGSleepTimerEndOfAlbum) logQueue(state);
     SGLog(@"sleep timer: set (mode %ld, %.0f s), fade %.0f s", (long)mode, seconds, SGSleepTimerFade());
     sg_timer = [NSTimer timerWithTimeInterval:kCheckEvery repeats:YES block:^(NSTimer *timer) { check(); }];
+    sg_timer.tolerance = kCheckEvery / 10;
     [NSRunLoop.mainRunLoop addTimer:sg_timer forMode:NSRunLoopCommonModes];
     check();
 }

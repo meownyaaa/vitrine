@@ -95,12 +95,17 @@ void SGRPlayerSetCoverHidden(BOOL hidden);
 
 #pragma mark - the lyrics in the player (PlayerLyrics.x)
 
-// Whether the playing track has lyrics the player can show.
 BOOL SGRPlayerLyricsAvailable(void);
 // Whether the playing track has none: its grace is over and nothing is looking for them any more.
 BOOL SGRPlayerLyricsNone(void);
-// Whether the player is showing them.
 BOOL SGRPlayerLyricsOpen(void);
+// The thumbnail on screen while the lyrics are open, in `host`'s coordinates; CGRectNull when lyrics are closed
+// or the thumbnail has not laid out.
+CGRect SGRPlayerLyricsThumbFrameIn(UIView *host);
+// Hides the lyrics thumbnail (or shows it again) while PlayerMorph.x flies a stand-in cover in its place.
+void SGRPlayerSetLyricsThumbHidden(BOOL hidden);
+// YES when the lyrics thumbnail is visible (open and not faded out while controls auto-hide).
+BOOL SGRPlayerLyricsThumbShown(void);
 // Hides a control that does not fit or while the lines are alone; records it in sg_faded when it fits.
 BOOL SGRPlayerLyricsFadeView(UIView *view, BOOL fits);
 // Shows them, or puts the cover back; does nothing when there are none to show.
@@ -185,6 +190,8 @@ UIView *SGRPlayerEncoreGlyphIn(SGRGlyphButton *button, NSString *name);
 // The screen stays on while the lyrics are open and a song plays (PlayerLyrics.x). On until switched off. Applies when the
 // lyrics next open or the player next changes.
 #define SGRKeyLyricsKeepAwake @"spotifyglass.redesign.lyrics.keepAwake"
+// Leave the lyrics open when the player minimizes (PlayerLyrics.x). Off until switched on.
+#define SGRKeyLyricsKeepOnMinimize @"spotifyglass.redesign.lyrics.keepOnMinimize"
 void SGRPlayerShowLandscape(BOOL show);
 // The playing track's lines came in, or turned out to be none: the landscape screen lays out for it.
 void SGRPlayerLandscapeLinesChanged(void);
@@ -215,7 +222,6 @@ CGFloat SGRPlayerClipDim(CGFloat luminance, BOOL contrast, BOOL lyrics);
 
 #pragma mark - the Visualizer (PlayerVisualiser.m)
 
-// The background is the Visualizer.
 BOOL SGRPlayerVisualiserShowing(void);
 // Puts the hills on the field or takes them off as the background says, lays them out, and blurs them while the
 // lyrics are open. Called on every layout pass of the field (PlayerField.x), when the lyrics come or go

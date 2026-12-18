@@ -79,8 +79,8 @@ static BOOL isNeutralTint(CGColorRef color) {
 // in its ClearChipView.
 static BOOL isChipFill(UIView *view) {
     if (view.superview == nil || ![view isMemberOfClass:UIView.class]) return NO;
-    NSString *parent = NSStringFromClass(view.superview.class);
-    return [parent isEqualToString:@"EncoreConsumerMobile_BaseKit.FilterChipView"] || [parent hasSuffix:@"ClearChipView"];
+    Class parent = view.superview.class;
+    return SGClassIs(parent, @"EncoreConsumerMobile_BaseKit.FilterChipView") || SGClassEndsWith(parent, @"ClearChipView");
 }
 
 // The opaque backing Spotify paints the library's pinned header with (#121212, black under the AMOLED hook).
@@ -89,8 +89,7 @@ static BOOL isChipFill(UIView *view) {
 static BOOL isLibraryHeader(UIView *view) {
     CGSize size = view.bounds.size;
     if (size.width < 300 || size.height < 100 || size.height > 260) return NO;
-    NSString *name = NSStringFromClass(view.class);
-    return [name hasSuffix:@"YourLibraryHeaderView"] || [name hasSuffix:@"FolderHeaderView"];
+    return SGClassEndsWith(view.class, @"YourLibraryHeaderView") || SGClassEndsWith(view.class, @"FolderHeaderView");
 }
 
 // The Spotify Code page is pushed into a sheet that can still contain the
@@ -231,7 +230,8 @@ enum { kInNowPlaying = 1, kInLyrics = 2, kInPage = 4 };
     UIView *sheet = sgr_sheetChromeRoot;
     // A page only ever loses the base surface, so another color asks after the player and the lyrics alone.
     if (color && (playlist || album || artist) && !SGIsBaseSurface(color)) playlist = album = artist = nil;
-    if (color && (nowPlaying || lyrics || playlist || album || artist || sheet)) {
+    // A fully clear color draws the same as none, so it needs no walk.
+    if (color && CGColorGetAlpha(color) > 0 && (nowPlaying || lyrics || playlist || album || artist || sheet)) {
         UIView *view = (UIView *)self.delegate;
         if ([view isKindOfClass:UIView.class] && view.layer == self && !SGKeepsColor(view)) {
             NSUInteger inside = 0;
@@ -340,6 +340,12 @@ static void watchSheetView(UIView *view, void (^pass)(UIView *view)) {
     if ([passed containsObject:cls]) return;
     [passed addObject:cls];
     SGRPassView(cls, ^(UIView *v) { if (sgr_sheetChromeRoot && SGIsInside(v, sgr_sheetChromeRoot)) pass(v); });
+}
+
+void SGRSetSheetPaintRoot(UIView *root) {
+    if (sgr_sheetChromeRoot == root) return;
+    sgr_sheetChromeRoot = root;
+    if (root) SGRWatchSheetPaint(root);
 }
 
 void SGRWatchSheetPaint(UIView *root) {

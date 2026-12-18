@@ -50,6 +50,7 @@
 #import "Redesigned/Kit/SGRKit.h"
 #import "Library.h"
 #import "Redesigned/ContextMenu/SGRContextMenuRows.h"
+#import "Redesigned/ContextMenu/ContextMenu.h"
 #import "Redesigned/Search/Search.h"
 
 NSString *const SGRLibraryListIdentifier = @"YourLibraryContent.collectionView";
@@ -74,14 +75,13 @@ static void vanish(UIView *view) {
 
 static UIView *childNamed(UIView *host, NSString *marker) {
     for (UIView *sub in host.subviews) {
-        if ([NSStringFromClass(sub.class) containsString:marker]) return sub;
+        if (SGClassNamed(sub.class, marker)) return sub;
     }
     return nil;
 }
 
 void SGRLibraryClearScrim(UIView *header) {
     if (!SGBelowiOS26()) {
-        // Preserve the existing native/26+ path exactly as before.
         vanish(childNamed(header, @"GradientView"));
         return;
     }
@@ -99,8 +99,8 @@ void SGRLibraryClearScrim(UIView *header) {
         fade.backgroundColor = UIColor.clearColor;
         CAGradientLayer *gradient = [CAGradientLayer layer];
         // The title starts around y=62 in Spotify's header and the chips
-        // start around y=110. The old fade had already lost much of its
-        // opacity where "Your Library" was drawn. Keep the top dark through
+        // start around y=110.
+        // Keep the top dark through
         // the beginning of the title, then dissolve across its lower half.
         // The fade's frame is still clipped at the REAL chip-row origin.
         // Reduce the heavy black cap, but let the softer darkening last
@@ -194,8 +194,9 @@ static void watchRow(UIView *row, UIView *header, NSArray<UIView *> *(*place)(UI
 
 static NSString *textIn(UIView *label) {
     __block NSString *text = nil;
-    SGForEachView(label, ^(UIView *view) {
-        if (!text && [view isKindOfClass:UILabel.class] && ((UILabel *)view).text.length) text = ((UILabel *)view).text;
+    SGFirstView(label, ^BOOL(UIView *view) {
+        if ([view isKindOfClass:UILabel.class] && ((UILabel *)view).text.length) text = ((UILabel *)view).text;
+        return text != nil;
     });
     return text;
 }
@@ -244,15 +245,16 @@ static const CGFloat kGroupPad = -2;
 
 static NSArray<UIView *> *placeRoot(UIView *header) {
     UIView *spotifyTitle = SGRFindByIdentifier(header, @"YourLibraryHeader.title", &kHeaderTitleKey);
-    SGRWatchLibraryCreateMenu(SGRFindByIdentifier(header, @"YourLibraryHeader.plus", &kPlusKey));
+    UIView *plus = SGRFindByIdentifier(header, @"YourLibraryHeader.plus", &kPlusKey);
+    SGRWatchLibraryCreateMenu(plus);
+    if (SGBelowiOS26()) SGRWatchLegacyLibraryCreateDropdown(plus);
     vanish(spotifyTitle);
     static const void *keys[] = {&kRecentsKey, &kSearchKey, &kPlusKey};
     NSMutableArray<UIView *> *trailing = controlsIn(header, @[
         @"YourLibraryHeader.recents", @"YourLibraryHeader.search", @"YourLibraryHeader.plus",
     ], keys, SGBelowiOS26());
-    __block UIView *face = nil;
-    SGForEachView(header, ^(UIView *view) {
-        if (!face && isFace(view) && view.bounds.size.width > 1) face = view;
+    UIView *face = SGFirstView(header, ^BOOL(UIView *view) {
+        return isFace(view) && view.bounds.size.width > 1;
     });
     if (face) [trailing addObject:face];
     if (!trailing.count) return trailing;
@@ -341,14 +343,14 @@ static BOOL inLibraryChips(UIView *view);
 // The cross at the leading end of the chips while a filter is picked (Clear filters, a ClearChipView): a round chip
 // of its own, a grey fill with the icon in it.
 static BOOL isClearChip(UIView *view) {
-    return [NSStringFromClass(view.class) hasSuffix:@"ClearChipView"];
+    return SGClassEndsWith(view.class, @"ClearChipView");
 }
 
 static void unclipChip(UIView *chip) {
     if (!SGUseLegacyGlass() || !inLibraryChips(chip)) return;
     SGRUnclipUpTo(chip.superview, ^BOOL(UIView *v) {
-        NSString *name = NSStringFromClass(v.class);
-        return [name hasSuffix:@"YourLibraryHeaderContentFiltersView"] || [name containsString:@"AssistedCurationFiltersElement"]
+        Class cls = v.class;
+        return SGClassEndsWith(cls, @"YourLibraryHeaderContentFiltersView") || SGClassNamed(cls, @"AssistedCurationFiltersElement")
             || [v.accessibilityIdentifier isEqualToString:SGRSearchFiltersIdentifier];
     });
 }
@@ -381,14 +383,14 @@ static void glassChips(UIView *header) {
     UIView *chips = SGRFindByIdentifier(header, @"Components.UI.FilterChips", &kChipsKey);
     if (!chips) return;
     SGForEachView(chips, ^(UIView *v) {
-        if (![NSStringFromClass(v.class) isEqualToString:@"EncoreConsumerMobile_BaseKit.FilterChipView"] && !isClearChip(v)) return;
+        if (!SGClassIs(v.class, @"EncoreConsumerMobile_BaseKit.FilterChipView") && !isClearChip(v)) return;
         glassChip(v);
         watchChip(v);
     });
 }
 
 static BOOL isChipView(UIView *view) {
-    return [NSStringFromClass(view.class) isEqualToString:@"EncoreConsumerMobile_BaseKit.FilterChipView"];
+    return SGClassIs(view.class, @"EncoreConsumerMobile_BaseKit.FilterChipView");
 }
 
 // Only the chips of a library header or a folder's, the search results' and the Find page's of the Add songs sheet
@@ -396,9 +398,9 @@ static BOOL isChipView(UIView *view) {
 // that are glass: Home has chips of its own, with their own treatment.
 static BOOL inLibraryChips(UIView *view) {
     for (UIView *v = view; v; v = v.superview) {
-        if ([NSStringFromClass(v.class) hasSuffix:@"YourLibraryHeaderContentFiltersView"]) return YES;
+        if (SGClassEndsWith(v.class, @"YourLibraryHeaderContentFiltersView")) return YES;
         if ([v.accessibilityIdentifier isEqualToString:SGRSearchFiltersIdentifier]) return YES;
-        if ([NSStringFromClass(v.class) containsString:@"AssistedCurationFiltersElement"]) return YES;
+        if (SGClassNamed(v.class, @"AssistedCurationFiltersElement")) return YES;
     }
     return NO;
 }
@@ -535,7 +537,7 @@ static void reconcileLibraryHeaderInset(UIScrollView *list, CGFloat reserve) {
 
 static void showListBehindHeader(UIView *page, UIView *header) {
     UIView *content = childNamed(page, @"YourLibraryContentView");
-    if (!content || ![NSStringFromClass(content.class) hasSuffix:@"YourLibraryContentView"]) return;
+    if (!content || !SGClassEndsWith(content.class, @"YourLibraryContentView")) return;
     UIView *candidate = SGRFindByIdentifier(content, SGRLibraryListIdentifier, &kListKey);
     if (![candidate isKindOfClass:UIScrollView.class]) return;
     UIScrollView *list = (UIScrollView *)candidate;
@@ -586,7 +588,7 @@ static void showListBehindHeader(UIView *page, UIView *header) {
 // the page's safe area, and leave Spotify's adjusted insets unchanged.
 static void showListUnderFloatingBar(UIView *page) {
     UIView *content = childNamed(page, @"YourLibraryContentView");
-    if (!content || ![NSStringFromClass(content.class) hasSuffix:@"YourLibraryContentView"]) return;
+    if (!content || !SGClassEndsWith(content.class, @"YourLibraryContentView")) return;
     UIScrollView *list = (UIScrollView *)SGRFindByIdentifier(content, SGRLibraryListIdentifier, &kListKey);
     if (![list isKindOfClass:UIScrollView.class]) return;
 
@@ -622,7 +624,7 @@ static void clearFilterStripe(UIView *header) {
 
 static void layoutRoot(UIView *page) {
     UIView *header = childNamed(page, @"YourLibraryHeaderView");
-    if (!header && SGSpotifyUses922Architecture()) {
+    if (!header && SGSpotifyUses92Architecture()) {
         static char kModernHeaderKey;
         static Class cls;
         static dispatch_once_t once;

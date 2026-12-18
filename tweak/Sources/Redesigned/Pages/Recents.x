@@ -9,8 +9,7 @@
 // So the stack is made as tall as the page from where it starts, and what the bars below took of the stack goes to
 // the list as its bottom inset: the last row clears them. The chips stay first in the stack, where Spotify put
 // them. Bringing them to the front put them at the bottom of the page, since the stack arranges its views in
-// order. The frames are set again after every pass of the view the stack stands in and of the stack, since
-// Spotify's constraints and the stack's layout put them back.
+// order.
 //
 // The list began where the chips end and clipped there, so rows scrolled up and were cut off in a straight line under
 // the chips, leaving a black band over the top of the page (the list {0, 52} in a stack at y=91). Now the list is as
@@ -28,12 +27,11 @@
 
 static char kListKey, kHeaderKey;
 
-// What shares the stack with the list: the row of chips.
 static UIView *chipsBesides(UIView *list) {
     // Find the FilterChipsElement beside the list. The plain 143pt header
     // placeholder can precede it.
     for (UIView *sub in list.superview.subviews) {
-        if (sub != list && [NSStringFromClass(sub.class) containsString:@"FilterChipsElement"])
+        if (sub != list && SGClassNamed(sub.class, @"FilterChipsElement"))
             return sub;
     }
     return nil;
@@ -58,18 +56,15 @@ static void extendRecentsList(UIView *page, UICollectionView *list) {
     // Where the list gives its touches up to the chips, in the stack's coordinates.
     NSNumber *zone = objc_getAssociatedObject(list, &kHeaderKey);
     if (!zone || fabs(zone.doubleValue - under) > 0.5) objc_setAssociatedObject(list, &kHeaderKey, @(under), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    // The bar and the chips are the list's top inset, the bars below its bottom inset.
     SGRSetListInsets(list, UIEdgeInsetsMake(room.top + under, 0, MAX(room.below, page.safeAreaInsets.bottom), 0));
 }
 
 // The row of chips scrolls inside the chips view: the chips of a filter just picked are put there after the page's
 // own layout, so the scroll view is watched, and every chip in it is dressed (a chip already dressed is left be).
 static UIScrollView *chipsScrollIn(UIView *chips) {
-    __block UIScrollView *found = nil;
-    SGForEachView(chips, ^(UIView *v) {
-        if (!found && [v isKindOfClass:UIScrollView.class]) found = (UIScrollView *)v;
+    return (UIScrollView *)SGFirstView(chips, ^BOOL(UIView *v) {
+        return [v isKindOfClass:UIScrollView.class];
     });
-    return found;
 }
 
 static void watchChips(UIView *chips) {

@@ -1,4 +1,4 @@
-// ListeningStats.h says what Listening stats is. This is the recording: PlayerState's observer is told
+// This is the recording: PlayerState's observer is told
 // when the track or playing changes, never the position, so a play's length is the wall-clock time it
 // spent playing, and it is written down when the next track takes over.
 //
@@ -14,6 +14,14 @@ SGPlayLog *SGListeningLog(void) {
     if (!log) {
         NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
         log = [[SGPlayLog alloc] initWithPath:[support stringByAppendingPathComponent:@"Vitrine/Listening.tsv"]];
+        // Read once for the stats page, the whole history (an imported export can be years of plays) would stay
+        // in memory for the rest of the launch. In the background, or when iOS runs low, it goes; the page reads
+        // the file again when it next asks. Both are posted on main, where the log is used.
+        for (NSNotificationName name in @[UIApplicationDidEnterBackgroundNotification, UIApplicationDidReceiveMemoryWarningNotification]) {
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [log forget]; });
+            }];
+        }
     }
     return log;
 }

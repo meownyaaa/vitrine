@@ -478,9 +478,8 @@ static void install(UIViewController *menu) {
             decide(menu, NO);
             return;
         }
-        // A header of Spotify's own sends Speed and pitch to the footer.
         UIView *header = table.tableHeaderView;
-        BOOL headerOurs = freeSlot(header) || [NSStringFromClass(header.class) hasPrefix:@"SG"];
+        BOOL headerOurs = freeSlot(header) || SGClassStartsWith(header.class, @"SG");
         if (!headerOurs || !freeSlot(table.tableFooterView)) {
             SGLog(@"local files: the menu's table has %@ and %@, Edit info left out",
                   header ? NSStringFromClass(header.class) : @"no header", table.tableFooterView ? NSStringFromClass(table.tableFooterView.class) : @"no footer");
