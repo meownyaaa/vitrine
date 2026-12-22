@@ -146,6 +146,20 @@ void SGLyricsPostJSON(NSURL *url, NSDictionary<NSString *, NSString *> *headers,
     });
 }
 
+void SGLyricsPostFormThen(NSURL *url, NSDictionary<NSString *, NSString *> *fields, id (^parse)(NSData *body), void (^done)(id parsed)) {
+    NSCharacterSet *plain = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    NSMutableArray<NSString *> *pairs = [NSMutableArray array];
+    [fields enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *value, BOOL *stop) {
+        [pairs addObject:[NSString stringWithFormat:@"%@=%@", name, [value stringByAddingPercentEncodingWithAllowedCharacters:plain]]];
+    }];
+    NSMutableURLRequest *request = requestFor(url, @{@"Content-Type": @"application/x-www-form-urlencoded"});
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = [[pairs componentsJoinedByString:@"&"] dataUsingEncoding:NSUTF8StringEncoding];
+    send(request, ^(NSData *body) {
+        onMain(done, parse(body));
+    });
+}
+
 // A pause this long between two lines gets a ♪, so Spotify's page does not hold the last one.
 static const NSInteger kBreakMs = 3000;
 
@@ -201,6 +215,7 @@ NSArray<SGLyricsProvider *> *SGLyricsAllProviders(void) {
             make(SGSpicyLyricsKey, @"Spicy Lyrics", @"Community word syncs, your own key", SGSpicyLyricsAsk),
             make(@"qqmusic", @"QQ Music", @"Line timing, Chinese catalog", SGQQMusicAsk),
             make(@"kugou", @"KuGou", @"Word timing, Chinese catalog", SGKuGouAsk),
+            make(@"petitlyrics", @"PetitLyrics", @"Line timing, Japanese catalog", SGPetitLyricsAsk),
             make(SGImportedLRCKey, @"Imported lyrics", @"Your own .lrc and .ttml files", SGImportedLRCAsk),
             make(@"genius", @"Genius", @"Untimed, when no other has lyrics", SGGeniusAsk),
         ];
@@ -225,11 +240,11 @@ static NSArray<NSString *> *fromLegacyKeys(void) {
 }
 
 // With nothing stored and nothing to carry over, every source is on: the user's own files first, word
-// timing ahead of line timing, the two Chinese catalogs once the rest have missed, and Genius's untimed
+// timing ahead of line timing, the Chinese and Japanese catalogs once the rest have missed, and Genius's untimed
 // words under everything.
 // Spicy Lyrics passes straight on without its key.
 static NSArray<NSString *> *defaultOrder(void) {
-    return @[SGImportedLRCKey, SGSpicyLyricsKey, @"binilyrics", @"musixmatch", @"unison", @"netease", @"lrclib", @"qqmusic", @"kugou", @"genius"];
+    return @[SGImportedLRCKey, SGSpicyLyricsKey, @"binilyrics", @"musixmatch", @"unison", @"netease", @"lrclib", @"qqmusic", @"kugou", @"petitlyrics", @"genius"];
 }
 
 NSArray<NSString *> *SGLyricsOrder(void) {
@@ -328,6 +343,7 @@ static void emptyKeepingPlaying(NSMutableDictionary *table) {
 static NSMutableDictionary<NSString *, id> *sg_kept;
 static NSMutableDictionary<NSString *, NSMutableArray *> *sg_waiting;
 static NSMutableSet<NSString *> *sg_missing;
+static _Atomic uint64_t sg_missingEpoch = 1;
 static SGLRU<NSString *, NSString *> *sg_credits;
 // Spotify's own has_lyrics per track, as its metadata said. The player's metadata is read many
 // times a second while a list scrolls, so a value already noted costs one lookup and no write. A dictionary, not
@@ -345,6 +361,24 @@ static void setUp(void) {
         sg_credits = [[SGLRU alloc] initWithLimit:kKeptTracks];
         sg_spotifyHas = [NSMutableDictionary dictionary];
     });
+}
+
+static void addMissing(NSString *trackID) {
+    if (!trackID.length) return;
+    @synchronized (sg_missing) {
+        if ([sg_missing containsObject:trackID]) return;
+        [sg_missing addObject:trackID];
+        atomic_fetch_add_explicit(&sg_missingEpoch, 1, memory_order_release);
+    }
+}
+
+static void removeMissing(NSString *trackID) {
+    if (!trackID.length) return;
+    @synchronized (sg_missing) {
+        if (![sg_missing containsObject:trackID]) return;
+        [sg_missing removeObject:trackID];
+        atomic_fetch_add_explicit(&sg_missingEpoch, 1, memory_order_release);
+    }
 }
 
 // Whether the source's lines are better than what the walk already has: any lines beat none, and
@@ -487,9 +521,7 @@ static void finish(SGLyricsWalk *walk) {
         // against Spotify's own lines as any walk's does, and the next walk asks the pick first again.
         if (sg_kept.count >= kKeptTracks) emptyKeepingPlaying(sg_kept);
         sg_kept[trackID] = lyrics ?: NSNull.null;
-        if (!lyrics) {
-            @synchronized (sg_missing) { [sg_missing addObject:trackID]; }
-        }
+        if (!lyrics) addMissing(trackID);
         if (sure && walk.saveAs) {
             // The merged answer names its source and no more; the credit's links and whether it must show are
             // noted by its text, in memory, so they go into the file with the lines.
@@ -716,6 +748,10 @@ void SGLyricsFetch(NSString *trackID, void (^done)(SGLyricsResult *result)) {
     });
 }
 
+uint64_t SGLyricsMissingEpoch(void) {
+    return atomic_load_explicit(&sg_missingEpoch, memory_order_acquire);
+}
+
 BOOL SGLyricsMayHave(NSString *trackID) {
     setUp();
     @synchronized (sg_missing) { return ![sg_missing containsObject:trackID]; }
@@ -862,7 +898,7 @@ void SGLyricsKeepChosen(NSString *trackID, SGLyricsResult *result) {
     result.picked = YES;
     if (sg_kept.count >= kKeptTracks) emptyKeepingPlaying(sg_kept);
     sg_kept[trackID] = result;
-    @synchronized (sg_missing) { [sg_missing removeObject:trackID]; }
+    removeMissing(trackID);
 }
 
 id SGLyricsKeptAnswer(NSString *trackID) {
@@ -874,8 +910,6 @@ void SGLyricsRestoreKept(NSString *trackID, id kept) {
     setUp();
     if (kept) sg_kept[trackID] = kept;
     else [sg_kept removeObjectForKey:trackID];
-    @synchronized (sg_missing) {
-        if (kept == NSNull.null) [sg_missing addObject:trackID];
-        else [sg_missing removeObject:trackID];
-    }
+    if (kept == NSNull.null) addMissing(trackID);
+    else removeMissing(trackID);
 }

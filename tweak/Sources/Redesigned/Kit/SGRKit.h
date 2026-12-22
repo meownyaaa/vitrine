@@ -12,6 +12,7 @@
 //     SGRActionRow.h the Play capsule and the stand-in button of a page's action row
 //     SGRDownload.h  Spotify's download state, read, and the glyph drawn for it
 //     SGRHeaderInfo.h a page header's title, creator, length, row and description, the Music app's
+//     SGRLogo.h      the user's own logo for an artist or an album, in place of the name
 //     SGRChips.h     Encore's filter chips on glass (Liked Songs, Recents)
 //     SGRStretchHero.h a page header's picture, dissolving into the field and stretching on a pull (album, artist)
 //     SGRRestyle.h   keeping Spotify's views restyled: suppress, digits, lookups, shadows, firing
@@ -22,6 +23,7 @@
 //     SGRRepaint.h   the areas the redesign keeps transparent when Spotify repaints them
 //     SGRAccent.h    the redesign's accent color; its AMOLED black is SGRAmoled.x, always on
 //     SGRDrawnText.h the text and the white of a SwiftUI card put on glass (the toasts, the tooltips)
+//     SGRDrawnCover.h covers drawn here for Liked Songs and Local Files
 //     Settings/SGMarquee.h  a title that glides when it is too long, every layer's, imported here for the screens
 //
 // Every hook file of the redesign starts its %ctor with `if (!SGRedesignedUI()) return;` and every one
@@ -44,7 +46,9 @@
 #import "SGRPlayingColour.h"
 #import "SGRPass.h"
 #import "SGRPhotoPick.h"
+#import "SGRLogo.h"
 #import "SGRRepaint.h"
 #import "SGRAccent.h"
 #import "SGRDrawnText.h"
+#import "SGRDrawnCover.h"
 #import "Settings/SGMarquee.h"

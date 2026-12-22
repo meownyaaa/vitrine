@@ -13,8 +13,10 @@
 //   ElementContentView<TabBarItemElement>, each with an SPTEncoreIconView and an SPTEncoreLabel.
 #import "Core/SGCore.h"
 #import "Navbar.h"
+#import "TabBarGeometry.h"
 #import "Redesigned/Kit/SGRTokens.h"
 #import "Redesigned/NowPlayingBar/NowPlayingBar.h"
+#import "Shared/Player/PlayerEvents.h"
 #import "Settings/SGPage.h"
 #import "Shared/Navigation/TabItems.h"
 #import "Headers/SPTEncoreIconView.h"
@@ -33,7 +35,7 @@ static inline BOOL SGRIsBarAutoSplit(void) {
     return SGHidden(SGRKeyNavbarAutoSplit);
 }
 
-static char kBarKey, kApartBarKey, kHostKey, kFadeKey, kTabNameKey, kPlatterSubKey, kPlatterTouchedKey;
+static char kBarKey, kApartBarKey, kHostKey, kFadeKey, kSearchPillKey, kTabNameKey, kPlatterSubKey, kPlatterTouchedKey;
 // On a UITabBarItem: the names of the Encore icons its image and selectedImage were drawn from (see fillBar).
 static char kGlyphNamesKey, kAppleIconsKey, kOwnIconKey, kModeTagKey, kActiveTintKey;
 static __weak UIView *sg_stockBar;
@@ -41,7 +43,10 @@ static __weak UIView *sg_stockBar;
 static CGRect sg_glassRow = {{INFINITY, INFINITY}, {0, 0}};
 static CGRect sg_inlineSlot = {{INFINITY, INFINITY}, {0, 0}};
 // See "minimized". sg_keepApart holds the second bar on screen while the main one grows back under it.
-static BOOL sg_minimized, sg_minimizedTarget, sg_keepApart, sg_transitioning;
+static BOOL sg_minimized, sg_minimizedTarget, sg_keepApart, sg_transitioning, sg_searchMode;
+static CGFloat sg_scrollSquish;
+static NSInteger sg_playerMorphActive;
+static __weak UIView *sg_lastNonSearchTab;
 
 @interface SGRSystemTabBar : UITabBar <UITabBarDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UIView *stockBar;
@@ -502,7 +507,10 @@ static UIView *platterIn(UIView *bar) {
     // One of Spotify's own takes the light back from a tab of the mod's own.
     if (!SGClassIs(source.class, @"SGRTabItemView")) SGRNavbarForgetTab();
     // Home tapped while on Home pops Spotify's stack, which would take Mod Settings straight off it.
-    if (!self.holding) forwardTap(source);
+    if (!self.holding) {
+        if (SGHidden(SGRKeyBottomSearch) && !SGRIsSearchTab(source) && !SGRLocalSearchDockActive()) sg_lastNonSearchTab = source;
+        forwardTap(source);
+    }
     self.partner.selectedItem = nil;
     self.partner.shown = nil;
     if (musicTaps && sg_minimized && !self.holding) SGRSetTabBarMinimized(NO, YES);
@@ -833,21 +841,64 @@ static UIView *selectedSource(SGRSystemTabBar *bar) {
 static UIView *autoSplitTrailingSource(NSArray<UIView *> *sources) {
     if (sources.count < 2) return nil;
     for (UIView *source in [sources reverseObjectEnumerator]) {
-        UIView *live = iconIn(source);
-        id icon = live ? encoreIconOf(live) : nil;
-        NSString *glyph = live ? appleGlyphOf(live, icon) : nil;
-        if ([glyph isEqualToString:@"search"]) return source;
-        NSString *title = labelIn(source).text.lowercaseString;
-        NSString *iconStr = iconName(icon).lowercaseString;
-        if ([title isEqualToString:@"search"] || [iconStr hasPrefix:@"search"]) {
-            return source;
-        }
+        if (SGRIsSearchTab(source)) return source;
     }
     return sources.lastObject;
 }
 
-static void syncBar(UIView *stockBar) {
-    if (!stockBar) return;
+static BOOL (*sg_localSearchActive)(void);
+static void (*sg_localSearchLayout)(void);
+
+void SGRRegisterLocalSearchDock(BOOL (*active)(void), void (*layout)(void)) {
+    sg_localSearchActive = active;
+    sg_localSearchLayout = layout;
+}
+
+BOOL SGRLocalSearchDockActive(void) {
+    return sg_localSearchActive && sg_localSearchActive();
+}
+
+void SGRLocalSearchDockDidLayout(void) {
+    if (sg_localSearchLayout) sg_localSearchLayout();
+}
+
+static const CGFloat kSearchHeight = 48;
+
+static CGRect systemSearchLead(void) {
+    return CGRectMake(kPlatterInset, (kApartItemWidth - kSearchHeight) / 2, kSearchHeight, kSearchHeight);
+}
+
+static CGRect systemSearchSlot(UIView *host) {
+    CGRect lead = systemSearchLead();
+    return CGRectMake(CGRectGetMaxX(lead) + SGRLegacySearchGap, CGRectGetMinY(lead),
+        SGRTabSearchFieldWidth(CGRectGetWidth(host.bounds), kPlatterInset, kSearchHeight, SGRLegacySearchGap), kSearchHeight);
+}
+
+static UIView *activeSource(UIView *stockBar, NSArray<UIView *> *sources) {
+    UIView *active = SGRNavbarLitTab();
+    if ([sources containsObject:active]) return active;
+    for (UIView *source in sources) if (isActive(source)) return source;
+    return selectedSource(objc_getAssociatedObject(stockBar, &kBarKey)) ?:
+        selectedSource(objc_getAssociatedObject(stockBar, &kApartBarKey));
+}
+
+static UIView *browseForTab(UIView *stockBar, UIView *active) {
+    UIView *browse = SGRIsSearchTab(active) ? SGRLegacyBrowseSearchField() : nil;
+    return browse.window == stockBar.window ? browse : nil;
+}
+
+static BOOL inputOwnsBar(UIView *active) {
+    return SGRLocalSearchDockActive() || (SGRLegacySearchInputActive() && (!active || SGRIsSearchTab(active)));
+}
+
+static NSUInteger sg_searchTabCount;
+
+static BOOL canShowSearchRow(UIView *stockBar, NSUInteger count) {
+    return SGHidden(SGRKeyBottomSearch) && count >= 2 && stockBar.window && !stockBar.hidden && stockBar.alpha > 0.01 &&
+        stockBar.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassCompact;
+}
+
+static void syncBarCore(UIView *stockBar, NSArray<UIView *> *sources, UIView *active, BOOL search) {
     sg_stockBar = stockBar;
 
     SGRSystemTabBar *bar = objc_getAssociatedObject(stockBar, &kBarKey);
@@ -880,14 +931,11 @@ static void syncBar(UIView *stockBar) {
     }
     stockBar.superview.layer.backgroundColor = NULL;
 
-    NSArray<UIView *> *sources = tabItems(stockBar);
     if (!sources.count) return;
-    // An item with no title is drawn by UIKit as its glyph alone, centered, on a bar of the same height.
     BOOL hideLabels = SGHidden(SGRKeyNavbarHideLabels);
-    UIView *active = SGRNavbarLitTab();
-    if (![sources containsObject:active]) active = nil;
-    for (UIView *source in sources) if (!active && isActive(source)) active = source;
-    active = active ?: selectedSource(bar) ?: selectedSource(apartBar);
+    BOOL input = search && inputOwnsBar(active);
+    if (input) sg_minimized = NO;
+    if (SGHidden(SGRKeyBottomSearch) && active && !SGRIsSearchTab(active)) sg_lastNonSearchTab = active;
 
     NSMutableArray<UIView *> *main = [NSMutableArray array], *apart = [NSMutableArray array];
     for (UIView *source in sources) [(SGRTabIsApart(source) ? apart : main) addObject:source];
@@ -899,7 +947,17 @@ static void syncBar(UIView *stockBar) {
     // split tab on one at the trailing end (falling back to Search when Split Search when minimized is on),
     // the way the Music app sandwiches the card. Without split tabs the expanded bar stays whole.
     BOOL minimized = sg_minimized && sources.count >= 2;
-    if (minimized) {
+    if (search) {
+        UIView *lead = sg_lastNonSearchTab;
+        if (![sources containsObject:lead]) {
+            for (UIView *source in sources) {
+                if (!SGRIsSearchTab(source)) { lead = source; break; }
+            }
+        }
+        main = [NSMutableArray arrayWithObject:lead ?: main.firstObject];
+        [apart removeAllObjects];
+        hideLabels = YES;
+    } else if (minimized) {
         BOOL autoSplit = SGRIsBarAutoSplit();
         UIView *autoTrailing = (!apart.count && autoSplit) ? autoSplitTrailingSource(sources) : nil;
         UIView *last = apart.lastObject ?: autoTrailing;
@@ -927,11 +985,16 @@ static void syncBar(UIView *stockBar) {
     CGFloat width = bounds.size.width;
     CGFloat height = MAX(bounds.size.height, SGRTabBarGlassHeight(bar, stockBar));
     CGRect frame = CGRectMake(0, CGRectGetMaxY(bounds) - height, width, height);
-    if (!CGRectEqualToRect(host.frame, frame)) host.frame = frame;
+    // Set bounds and center rather than frame so a scroll-squish scale transform on host never inflates host.bounds.
+    CGRect hostBounds = CGRectMake(0, 0, width, height);
+    CGPoint anchor = host.layer.anchorPoint;
+    CGPoint hostCenter = CGPointMake(frame.origin.x + width * anchor.x, frame.origin.y + height * anchor.y);
+    if (!CGRectEqualToRect(host.bounds, hostBounds)) host.bounds = hostBounds;
+    if (!CGPointEqualToPoint(host.center, hostCenter)) host.center = hostCenter;
     placeFade(stockBar, frame, minimized);
     CGRect mainFrame = host.bounds, apartFrame = CGRectZero;
     CGFloat side = kApartItemWidth + 2 * kPlatterInset;
-    if (minimized) {
+    if (minimized || search) {
         mainFrame.size.width = side;
         apartFrame = CGRectMake(width - side, 0, side, height);
     } else if (apart.count) {
@@ -941,7 +1004,32 @@ static void syncBar(UIView *stockBar) {
     } else {
         apartFrame = CGRectMake(width - side, 0, side, height);
     }
-    if (!CGRectEqualToRect(bar.frame, mainFrame)) bar.frame = mainFrame;
+    SGRBrowseSearchPill *pill = objc_getAssociatedObject(host, &kSearchPillKey);
+    if (search && !pill) {
+        pill = [SGRBrowseSearchPill new];
+        objc_setAssociatedObject(host, &kSearchPillKey, pill, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [host addSubview:pill];
+    }
+    CGRect searchSlot = systemSearchSlot(host);
+    CGRect collapsed = CGRectMake(width - kPlatterInset - kSearchHeight, CGRectGetMinY(searchSlot), kSearchHeight, kSearchHeight);
+    UIView *browse = search && !input ? browseForTab(stockBar, active) : nil;
+    [pill updateSource:browse frame:minimized ? collapsed : searchSlot from:input ? CGRectZero : collapsed];
+    if (browse && pill.superview == host) SGRLegacySetBrowseSearchHosted(browse);
+    else if (!input) SGRLegacySetBrowseSearchHosted(nil);
+
+    // Keep UIKit's one-item platter square and scale it with its glass.
+    // The logical 62pt platter becomes the same 48pt as the search controls.
+    CGFloat scale = search ? kSearchHeight / kApartItemWidth : 1;
+    CGPoint center = CGPointMake(CGRectGetMidX(mainFrame), CGRectGetMidY(mainFrame));
+    if (search) {
+        CGRect lead = systemSearchLead();
+        center = CGPointMake(CGRectGetMidX(lead), CGRectGetMinY(lead) + mainFrame.size.height * scale / 2);
+    }
+    CGRect barBounds = (CGRect){bar.bounds.origin, mainFrame.size};
+    if (!CGRectEqualToRect(bar.bounds, barBounds)) bar.bounds = barBounds;
+    if (!CGPointEqualToPoint(bar.center, center)) bar.center = center;
+    CGAffineTransform transform = CGAffineTransformMakeScale(scale, scale);
+    if (!CGAffineTransformEqualToTransform(bar.transform, transform)) bar.transform = transform;
     if (apartBar && !CGRectEqualToRect(apartBar.frame, apartFrame)) apartBar.frame = apartFrame;
 
     // The items go in once the bars are laid out at their frames. UIKit sizes an item's title by the platter it
@@ -956,7 +1044,7 @@ static void syncBar(UIView *stockBar) {
     BOOL missing = fillBar(bar, main, hideLabels, active, minimized);
     if (apart.count) missing |= fillBar(apartBar, apart, hideLabels, active, minimized);
     BOOL compactMin = minimized && SGRIsNavbarCompact();
-    selectActive(bar, active, compactMin);
+    selectActive(bar, active, compactMin || search);
     if (apart.count) selectActive(apartBar, active, compactMin);
     [bar setNeedsLayout];
     [bar layoutIfNeeded];
@@ -997,6 +1085,72 @@ static void syncBar(UIView *stockBar) {
     }
     logBarOnce(bar);
     makeRoom(containerOf(stockBar));
+    if (SGHidden(SGRKeyBottomSearch)) {
+        SGRLegacyMainSearchTabBarDidLayout(!active || SGRIsSearchTab(active));
+        SGRLocalSearchDockDidLayout();
+    }
+}
+
+static void syncBar(UIView *stockBar) {
+    static BOOL syncing;
+    BOOL bottomSearch = SGHidden(SGRKeyBottomSearch);
+    if (bottomSearch && syncing) return;
+    NSArray<UIView *> *sources = tabItems(stockBar);
+    if (!bottomSearch && !sg_searchMode) {
+        syncBarCore(stockBar, sources, activeSource(stockBar, sources), NO);
+        return;
+    }
+    syncing = YES;
+    sg_searchTabCount = sources.count;
+    UIView *active = activeSource(stockBar, sources);
+    BOOL search = canShowSearchRow(stockBar, sources.count) && (inputOwnsBar(active) || browseForTab(stockBar, active));
+    BOOL changed = search != sg_searchMode;
+    sg_searchMode = search;
+    void (^layout)(void) = ^{
+        syncBarCore(stockBar, sources, active, search);
+        if (changed) SGRNowPlayingBarFollowTabBar();
+    };
+    if (changed && stockBar.window && !SGRReduceMotion() && UIView.areAnimationsEnabled && UIView.inheritedAnimationDuration <= 0) {
+        [UIView animateWithDuration:0.38 delay:0 usingSpringWithDamping:0.95 initialSpringVelocity:0
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:layout completion:nil];
+    } else layout();
+    syncing = NO;
+}
+
+void SGRRefreshSearchPresentation(void) {
+    if (!SGHidden(SGRKeyBottomSearch)) return;
+    if (SGRLegacyTabBarOn()) { SGRLegacyRefreshSearchPresentation(); return; }
+    static BOOL pending;
+    if (pending) return;
+    pending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pending = NO;
+        if (sg_stockBar.window) syncBar(sg_stockBar);
+    });
+}
+
+BOOL SGRTabBarSearchMode(void) {
+    return SGRLegacyTabBarOn() ? SGRLegacyTabBarSearchMode() : sg_searchMode && !sg_minimized;
+}
+
+BOOL SGRSearchTabBarCanHost(UIView *view) {
+    if (SGRLegacyTabBarOn()) return SGRLegacySearchTabBarCanHost(view);
+    return view.window == sg_stockBar.window && canShowSearchRow(sg_stockBar, sg_searchTabCount);
+}
+
+CGRect SGRSearchTabBarSlot(UIView *view) {
+    if (SGRLegacyTabBarOn()) return SGRLegacySearchTabBarSlot(view);
+    UIView *stock = sg_stockBar;
+    UIView *host = objc_getAssociatedObject(stock, &kHostKey);
+    UIWindow *window = [view isKindOfClass:UIWindow.class] ? (UIWindow *)view : view.window;
+    if (!window || host.window != window || stock.hidden || stock.alpha < 0.01 ||
+        stock.traitCollection.horizontalSizeClass != UIUserInterfaceSizeClassCompact) return CGRectNull;
+    CGRect slot = systemSearchSlot(host);
+    CGRect inWindow = [host convertRect:slot toView:window];
+    if (CGRectGetWidth(slot) < 80 || CGRectGetMinY(inWindow) < CGRectGetMidY(window.bounds) ||
+        CGRectGetMaxY(inWindow) > CGRectGetMaxY(window.bounds) + 1) return CGRectNull;
+    return view == window ? inWindow : [window convertRect:inWindow toView:view];
 }
 
 #pragma mark - minimized
@@ -1019,6 +1173,10 @@ BOOL SGRTabBarMinimizedTarget(void) {
 
 BOOL SGRTabBarIsTransitioning(void) {
     return sg_transitioning;
+}
+
+void SGRSetPlayerMorphActive(BOOL active) {
+    sg_playerMorphActive = MAX(0, sg_playerMorphActive + (active ? 1 : -1));
 }
 
 static void setMinimized(BOOL minimized, BOOL animated);
@@ -1045,6 +1203,7 @@ void SGRSetTabBarMinimized(BOOL minimized, BOOL animated) {
     NSUInteger request = ++sg_request;
     sg_minimizedTarget = minimized;
     if (!animated) {
+        SGRSetTabBarScrollSquish(0, NO);
         [UIView performWithoutAnimation:^{ applyMinimized(minimized, NO); }];
         return;
     }
@@ -1055,6 +1214,34 @@ void SGRSetTabBarMinimized(BOOL minimized, BOOL animated) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (request == sg_request) applyMinimized(minimized, YES);
     });
+}
+
+// Compresses the tab bar with rubber-band resistance as the user drags down before the minimize threshold.
+static void applyScrollSquish(UIView *host, CGFloat progress) {
+    CGFloat active = (!sg_minimized && !SGRReduceMotion() && progress > 0) ? progress : 0;
+    CGAffineTransform transform = SGRTabBarSquishTransform(active, 0);
+    if (host && !CGAffineTransformEqualToTransform(host.transform, transform)) {
+        host.transform = transform;
+    }
+}
+
+void SGRSetTabBarScrollSquish(CGFloat progress, BOOL animated) {
+    if (SGRLegacyTabBarOn()) return;
+    if (!SGHidden(SGRKeyNavbarScrollSquish) || SGRReduceMotion() || sg_minimized) progress = 0;
+    progress = MIN(1.0, MAX(0.0, progress));
+    if (fabs(progress - sg_scrollSquish) < 0.001) return;
+    sg_scrollSquish = progress;
+    UIView *stockBar = sg_stockBar;
+    UIView *host = stockBar ? objc_getAssociatedObject(stockBar, &kHostKey) : nil;
+    void (^apply)(void) = ^{
+        applyScrollSquish(host, progress);
+        SGRNowPlayingBarSetScrollSquish(progress);
+    };
+    if (animated && host.window && !SGRReduceMotion()) {
+        SGRAnimate(SGRIsNavbarCompact() ? SGRMotionCompactBar : SGRMotionBar, apply, nil);
+    } else {
+        [UIView performWithoutAnimation:apply];
+    }
 }
 
 #pragma mark - one move
@@ -1136,6 +1323,12 @@ static UILabel *labelPicture(UILabel *label, UIView *host) {
     return copy;
 }
 
+static UILabel *buttonLabel(UIView *button) {
+    return (UILabel *)SGFirstView(button, ^BOOL(UIView *v) {
+        return [v isKindOfClass:UILabel.class] && isVisibleInHost(v, button) && ((UILabel *)v).text.length > 0;
+    });
+}
+
 // A picture of a tab button, in the host: its glyph and its title, drawn again the way UIKit shows them.
 static UIView *buttonPicture(UIView *button, UIView *host) {
     CGRect shown = shownIn(button, host);
@@ -1152,12 +1345,11 @@ static UIView *buttonPicture(UIView *button, UIView *host) {
         copy.frame = CGRectOffset(inHost, -shown.origin.x, -shown.origin.y);
         [picture addSubview:copy];
     }
-    for (UIView *sub in button.subviews) {
-        if (![sub isKindOfClass:UILabel.class] || sub.hidden || sub.alpha <= 0.01) continue;
-        UILabel *copy = labelPicture((UILabel *)sub, host);
+    UILabel *label = buttonLabel(button);
+    if (label) {
+        UILabel *copy = labelPicture(label, host);
         copy.frame = CGRectOffset(copy.frame, -shown.origin.x, -shown.origin.y);
         [picture addSubview:copy];
-        break;
     }
     return picture;
 }
@@ -1183,11 +1375,9 @@ static SGRBarState barState(UIView *host) {
         // The lit copy is left out, or its picture would show the tab lit outside the bubble.
         if (isLitCopy(v, host)) return;
         [state.buttons setObject:buttonPicture(v, host) forKey:v];
-        for (UIView *sub in v.subviews) {
-            if ([sub isKindOfClass:UILabel.class] && !sub.hidden && sub.alpha > 0.01) {
-                [state.labels setObject:labelPicture((UILabel *)sub, host) forKey:v];
-                break;
-            }
+        UILabel *label = buttonLabel(v);
+        if (label) {
+            [state.labels setObject:labelPicture(label, host) forKey:v];
         }
     });
     return state;
@@ -1385,6 +1575,10 @@ static UIView *anyPlatterIn(UIView *bar) {
 static void setMinimized(BOOL minimized, BOOL animated) {
     UIView *stockBar = sg_stockBar;
     if (minimized == sg_minimized) return;
+    if (minimized && SGRLegacySearchTransitionBlocksMinimize()) {
+        sg_minimizedTarget = sg_minimized;
+        return;
+    }
     // Spotify's regular width bar is not the glass one's row of tabs; it stays as it is. One tab has nothing to
     // shrink to.
     if (minimized && (!stockBar.window || stockBar.traitCollection.horizontalSizeClass != UIUserInterfaceSizeClassCompact || tabItems(stockBar).count < 2)) {
@@ -1461,7 +1655,12 @@ static void setMinimized(BOOL minimized, BOOL animated) {
             syncBar(stockBar);
             [host layoutIfNeeded];
         }
-        if (!animated) SGRNowPlayingBarFollowTabBar();
+        if (!animated) {
+            sg_scrollSquish = 0;
+            applyScrollSquish(host, 0);
+            SGRNowPlayingBarSetScrollSquish(0);
+            SGRNowPlayingBarFollowTabBar();
+        }
     }];
     if (!animated) {
         sg_transitioning = NO;
@@ -1474,6 +1673,9 @@ static void setMinimized(BOOL minimized, BOOL animated) {
     NSString *apartName = trailItem.accessibilityLabel ?: trailItem.title;
     BOOL splitTransition = !hasPermanentSplit && (minimized ? willAutoSplit : wasShowingApart);
     moveFrom(host, before, bar, apartName, splitTransition, ^{
+        sg_scrollSquish = 0;
+        applyScrollSquish(host, 0);
+        SGRNowPlayingBarSetScrollSquish(0);
         SGRNowPlayingBarFollowTabBar();
     }, ^(BOOL finished) {
         SGRNowPlayingBarMoving(NO);
@@ -1502,7 +1704,10 @@ CGRect SGRTabBarInlineSlot(UIView *host, CGFloat height) {
     UIView *stockBar = sg_stockBar;
     UIView *bar = stockBar ? objc_getAssociatedObject(stockBar, &kBarKey) : nil;
     UIView *apartBar = stockBar ? objc_getAssociatedObject(stockBar, &kApartBarKey) : nil;
-    if (!sg_minimized || !host || !bar.window || stockBar.hidden || stockBar.alpha < 0.01) return CGRectNull;
+    BOOL keepMinimizedActive = !SGRLegacyTabBarOn() && SGHidden(SGRKeyNavbarKeepMinimized) && !SGRReduceMotion();
+    BOOL playerTransitionOrOpen = SGPlayerIsOpen() || SGPlayerTransitionEnds() > 0 || sg_playerMorphActive > 0;
+    BOOL stockHiddenAllowed = keepMinimizedActive && playerTransitionOrOpen && (stockBar.window != nil);
+    if (!sg_minimized || !host || !bar.window || (!stockHiddenAllowed && (stockBar.hidden || stockBar.alpha < 0.01))) return CGRectNull;
     // Calculated from the bars' settled frames, never from live platter subview frames which moveFrom resets
     // to their pre-animation start rects before invoking SGRNowPlayingBarFollowTabBar.
     BOOL hasApart = apartBar && (!apartBar.hidden || ((SGRSystemTabBar *)apartBar).sources.count > 0);
@@ -1517,6 +1722,12 @@ CGRect SGRTabBarInlineSlot(UIView *host, CGFloat height) {
         ? CGRectGetMaxX(trail) - inset - apartItemW - gap
         : CGRectGetMaxX([stockBar convertRect:stockBar.bounds toView:host]) - inset;
     CGFloat middle = CGRectGetMinY(lead) + kApartItemWidth / 2.0;
+    if (sg_searchMode) {
+        CGRect search = [bar.superview convertRect:systemSearchSlot(bar.superview) toView:host];
+        left = CGRectGetMinX(search);
+        middle = CGRectGetMidY(search);
+        right = CGRectGetMaxX(search) - kSearchHeight - SGRLegacySearchGap;
+    }
     CGRect slot = CGRectMake(left, middle - height / 2.0, MAX(0, right - left), height);
     // A bar Spotify has slid away for a page takes the slot off the screen with it.
     CGRect inWindow = [host convertRect:slot toView:nil];
@@ -1526,9 +1737,14 @@ CGRect SGRTabBarInlineSlot(UIView *host, CGFloat height) {
 
 // Only the x edges are meant; a bar Spotify has slid away for a page keeps them.
 CGRect SGRTabBarGlassRow(UIView *host) {
+    if (SGRLegacyTabBarOn()) return SGRLegacyTabBarGlassRow(host);
     UIView *stockBar = sg_stockBar;
     UIView *bar = stockBar ? objc_getAssociatedObject(stockBar, &kBarKey) : nil;
     if (!host || !bar.window || stockBar.traitCollection.horizontalSizeClass != UIUserInterfaceSizeClassCompact) return CGRectNull;
+    if (SGRTabBarSearchMode()) {
+        CGRect slot = SGRSearchTabBarSlot(host);
+        if (!CGRectIsNull(slot)) return CGRectUnion(slot, [bar.superview convertRect:systemSearchLead() toView:host]);
+    }
     return platterEdges(stockBar, host);
 }
 
@@ -1594,7 +1810,8 @@ static void itemDidLayOut(UIView *item) {
 - (void)setSelectedViewController:(UIViewController *)controller {
     %orig;
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Another tab brings the minimized bar back (HIG, Tab bars).
+        // Another tab brings the minimized bar back (HIG, Tab bars) and releases any leftover scroll squish.
+        SGRSetTabBarScrollSquish(0, YES);
         SGRSetTabBarMinimized(NO, YES);
         UIView *bar = sg_stockBar;
         if (bar) syncBar(bar);

@@ -19,6 +19,7 @@ typedef NS_ENUM(NSInteger, SGLockArtwork) {
 };
 // Off below iOS 26, which has no animated artwork on the lock screen.
 SGLockArtwork SGLockScreenArtwork(void);
+NSString *SGLockScreenArtworkSummary(void);   // the choice's name, beside the root page's row
 // Below iOS 26 with a jailbreak: the song's Canvas, or Apple Music's animated cover, in place of the lock screen's own
 // large cover (a tap on its player's cover opens it), by Vitrine Addon in SpringBoard (Shared/Haptics/SGHapticRelay.h).
 // Off until switched on.
@@ -60,6 +61,11 @@ typedef NS_ENUM(NSInteger, SGMotionShape) {
 // `pixels` is the width it is shown at; the closest stream at or above it is downloaded.
 void SGMotionAlbumCover(NSString *artist, NSString *album, SGMotionShape shape, CGFloat pixels,
                         void (^done)(NSURL *file));
+
+// The album's genre and Apple Music's note about it (SGAlbumAbout.h), or nil. Asked in one
+// pass with SGMotionAlbumCover, the two share one search. Kept for the launch. `done` runs on the main queue.
+@class SGAlbumAbout;
+void SGMotionAlbumAbout(NSString *artist, NSString *album, void (^done)(SGAlbumAbout *about));
 
 // The editions of the album that have an animated cover of their own, by the catalog's names (Midnights, Midnights
 // (3am Edition)), or nil when the catalog could not be asked. One search each call, so call it for a person's choice

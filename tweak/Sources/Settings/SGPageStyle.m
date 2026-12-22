@@ -1,4 +1,5 @@
 #import "SGPageStyle.h"
+#import "SGRestartBar.h"
 #import "Core/SGCore.h"
 
 // The rows' title font of Spotify's settings list ([0]) and of its side drawer ([1]).
@@ -117,8 +118,14 @@ static CGFloat barsHeight(UIView *view) {
 
 // The now playing bar and the tab bar float over the content, and the safe area does not cover
 // them, so the pages inset themselves by however much of the window the bars take.
+CGFloat SGBarBottomInsetForView(UIView *view) {
+    return MAX(0, barsHeight(view) - view.safeAreaInsets.bottom);
+}
+
 void SGInsetForBars(UITableView *table) {
-    CGFloat bottom = MAX(0, barsHeight(table) - table.safeAreaInsets.bottom);
+    CGFloat bottom = SGBarBottomInsetForView(table);
+    SGPlaceRestartBar(table, bottom);
+    bottom += SGRestartBarRoom(table);
     if (table.contentInset.bottom == bottom) return;
     UIEdgeInsets inset = table.contentInset;
     inset.bottom = bottom;
@@ -385,6 +392,7 @@ void SGOfferRestart(NSString *message) {
 void SGShowNotice(UIViewController *owner, NSString *title, NSString *message) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:SGL(@"OK") style:UIAlertActionStyleCancel handler:nil]];
+    SGPresentDark(alert);
     UIViewController *presenter = owner ?: SGTopController();
     [presenter presentViewController:alert animated:YES completion:nil];
 }

@@ -11,7 +11,8 @@
     tweak/Sources/Settings/     the Mod Settings framework: SGPage (a page on Spotify's stack), SGModPage (sections
                                 of rows: switches, choices, sliders, links, rows shown only while a choice
                                 asks for them, and rows grayed out while the switch they wait on is off, a tap
-                                on one nudging that switch), SGPageStyle (the system Settings look), SGGlowSwitch,
+                                on one nudging that switch, a preview pinned over them), SGPageStyle (the system
+                                Settings look), SGRestartBar (the bar that counts what waits for a restart), SGGlowSwitch,
                                 SGMarquee (a title that glides side to side when it is too long, for every layer)
     tweak/Sources/Shared/       what works the same with either look, see Layers below
     tweak/Sources/Native/       tweaks on Spotify's own screens, running only while Redesigned UI is off
@@ -26,7 +27,8 @@
     scripts/                    pipeline.sh (build + inject), build-extension.sh (the widget extension, without an
                                 Xcode project), merge-appintents.py (the widget's intents into Spotify's), insert-dylib.py (a load command into
                                 Spotify's extensions), install.sh (sign + install), record-trees.py, record-session.py,
-                                dump-log.sh, extract-flags.py, check-layers.sh (the one-way imports between layers),
+                                dump-log.sh, extract-flags.py, make-rhymes.py (Highlight rhymes' table, from the CMU
+                                Pronouncing Dictionary), check-layers.sh (the one-way imports between layers),
                                 check-traps.sh (the known traps of AGENTS.md a script can see), check-languages.py
                                 (checks that the translation tables hold the same English lines), phone.py (the
                                 phone driver's client, see Diagnostics); tests/, C tests of plain C code that build
@@ -145,7 +147,9 @@ Shared:
                   times (KaraokeTiming.m, which splits Thai, Lao, Khmer and Burmese at the system's dictionary words), which line to name where two voices sing at once (the one that came in first,
                   for the lock screen and the Live Activity), a line in another alphabet in Latin letters, offline by Apple's
                   transforms, kanji read the Japanese way in a song with kana (Romanise.m; checked on the simulator by
-                  harness/lyrics' -romanise), and the Lyrics page's parts. Lines are kept in time order
+                  harness/lyrics' -romanise), the search for the words that rhyme, which the redesign's lyrics view colors when the
+                  Lyrics page's Highlight rhymes is on (Rhymes.m: English lyrics, on the phone, from the table Rhymes.bin that
+                  scripts/make-rhymes.py makes; checked on the Mac by harness/rhymes/), and the Lyrics page's parts. Lines are kept in time order
                   whatever order a source lists them in. The Lyrics page's Delay (Timing, 0 to 1000 ms, either look)
                   shows every line that much later than the song, for Bluetooth headphones: whatever times lines
                   against the position takes it off first (the redesign's lyrics view and its word sweep, the lock
@@ -188,7 +192,16 @@ Shared:
                   it and, when that finds nothing, with the simplified one (the title as it is goes first, because
                   the simplified form of a Japanese title is not that song's title). NetEase.m sends its requests
                   without cookies: a search sent with the cookie NetEase sets comes back with
-                  the wrong songs. Checked on the Mac against harness/lyrics-sources/. Genius.m, last: untimed words for a track no
+                  the wrong songs. PetitLyrics.m, a Japanese catalog, line timed: its search (a form POST,
+                  SGLyricsPostFormThen) maps a romanized artist to the Japanese name itself, so it is asked with title and
+                  artist first and with the title alone only when nothing it found fits (an artist it spells another
+                  way); of the songs that fit the same title, artist and 8 s length rules, the official copy is taken,
+                  else the one nearest the track's length. Timing is asked for as word timed XML (lyricsType 3, read by
+                  SGPetitLyricsWordLines), which public client ids no longer get: the server sends a binary sheet of line
+                  starts (MHDROBJT, XORed with a key from its header) in its place, and the text comes apart as
+                  lyricsType 1, so lines are paired with starts only when the counts agree, and the text is kept untimed
+                  otherwise. Checked on the Mac against
+                  harness/lyrics-sources/. Genius.m, last: untimed words for a track no
                   other source has, the song found by the search the line meanings share (SGGeniusSongIn in SongMatch.m, whose match LRCLIB's search shares too)
                   and the words read from its embed script, which is scraping (no API gives the text); checked on
                   the Mac against harness/genius-lyrics/. color-lyrics is answered with whichever won
@@ -414,7 +427,10 @@ Shared:
                   buffer passes untouched: one engine never runs on two threads. A flat Graphic EQ curve installs no
                   stage, the compander with every amount at 0 is not run, and a frequency a GraphicEQ text gives twice
                   keeps the gain given last (SGDSPFilters.m). The effects are the SGDSP*.m files, on Accelerate,
-                  Apple's Reverb2 unit, libbs2b and EEL2 (vendor/audio). Settings apply as they change, on a queue of
+                  Apple's Reverb2 unit, libbs2b and EEL2 (vendor/audio). Ambient sound (SGDSPAmbient.m) adds rain,
+                  waves, wind or a colored noise to the music, made from random numbers as it plays, so there are no
+                  sound files. It runs last, so no other effect changes it. Music Haptics
+                  hears the music without it (SGAudioMusicAlone). Settings apply as they change, on a queue of
                   its own; the file effects read their files from Documents/Vitrine/Audio effects
                   (AudioEffectsFiles.m). Presets and Headphones (AudioEffectsPresets.h lists their files): seven
                   built-in presets over a reset that keep the Graphic EQ, the user's own as a copy of every dsp key, the
@@ -459,6 +475,12 @@ Shared:
                   flipped before Spotify has read its settings takes effect once it has. While the switch
                   is on, one log line per track change (the probe) gives the current and next track's automix.* and md_*
                   metadata and the settings
+    SpotifyMetadata/ what the mod asks Spotify's own servers about its catalog, with the headers of Spotify's own
+                  requests (SpotifyMetadata.h): an album's track URIs from context-resolve, which AlbumQueue/ uses too, and
+                  messages about tracks from extended-metadata (SGExtendedMetadata.m builds the request and reads the
+                  reply). Music Haptics takes a track's ISRC from it, the redesign's album page each track's play count
+                  (SGPlayCounts.m: extension kind 185, OnPlatformReputationTrait, field 3), and its podcast page the show's large cover (SGShowCover.m: kind 11, ShowV4). Checked by harness/haptics/track.m and
+                  harness/album-queue/
     SpotifyPrefs/ Spotify's preferences object, the one Settings > Playback writes, captured as Spotify makes it at
                   launch, for Lossless's streaming quality and AutoMix. Its user's settings read 0 until they are read
                   in, about 3 s into a launch, so SGSpotifyPreferences is nil until the playback speed (a percent, never
@@ -782,6 +804,11 @@ Redesigned:
                   (LyricsText.h). With the Lyrics page's Romanized lyrics on, a line in another alphabet has the same
                   again in Latin letters right under its words (the source's own pronunciation where it is hidden, none
                   where it shows), before the translation, at the pronunciation's size, lit with its line but never swept.
+                  With the Lyrics page's Highlight rhymes on (`spotifyglass.lyricsRhymes`, off by default), words of
+                  English lyrics that rhyme share one of six colors, each on a chip of it: the ends of lines at most
+                  four apart, or two where they only nearly rhyme (time, line), and the words inside those lines that
+                  fully rhyme with them. They are found with the lines' measuring, off the main thread, and the
+                  chips are plain layers with no work per frame.
                   A word held 0.9 s or more glows and its letters rise in a wave as the sweep reaches
                   them. With the Lyrics page's Show backing vocals on cue on (`spotifyglass.redesign.lyrics.backingOnCue`,
                   off by default), a backing vocal's row is out of the stack until 0.6 s before its first word, grows
@@ -811,7 +838,8 @@ Redesigned:
                   (the first shelf, or the one Cards from names, found in Spotify's feed model before its cells are
                   built, moved above the shortcuts and drawn as large cards in their covers' colors with no heading
                   unless Show Top picks heading is on, the page tinted by the first card) and each shortcut tile as
-                  a glass pill in its cover's color with its name in bold on up to two lines; in FLEX builds a meter
+                  a glass pill in its cover's color with its name in bold on up to two lines (Glass shortcut tiles, off until
+                  switched on, read at launch, needs the Home look, makes them clear Liquid Glass with no cover color); in FLEX builds a meter
                   of each scroll's frames and the hooks' time (Home.h lists its files). Playing song's color (off until
                   switched on, read at launch, needs the Home look) puts the playing cover's tint (Kit/SGRPlayingColour.h,
                   read once per artwork) in that page color in place of the first card's, fading in as the cover changes
@@ -827,8 +855,15 @@ Redesigned:
                   "Find in this show" page and "Find on this page" have their field and Cancel on glass the same way.
                   The results page takes the color of its top result (SearchResultColor.x): a wash 480pt tall, the color the
                   first row's cover gives on Home's palette call, fading to clear at the top of the results list, crossfading
-                  as the query or a filter changes item 0 and kept while that row is scrolled off. Its switch "Top result's
-                  color" (on until switched off, read at launch) sits on the Home page of Mod Settings beside Spotify Codes
+                  as the query or a filter changes item 0 and kept while that row is scrolled off. The first result is a
+                  card there and on the page typed into (SearchTopCard.x): Spotify's own row stays, with its buttons and its
+                  tap, its cell grown, a fill in the cover's color behind it, the cover larger and the title and the line
+                  under it drawn larger. A taller row (an episode) and the pages of one filter keep Spotify's rows. While
+                  typing, Spotify's first suggestion that goes on from the text completes it in gray after the caret, with an
+                  arrow that takes it, and the other suggestions are one row of pills in place of a row each
+                  (SearchCompletion.x); a pill's tap is its row's. Left-to-right fields only for the gray text. The switches
+                  "Top result's color", "Top result card" and "Search completion" (on until switched off, read at launch) sit
+                  on the Search page of Mod Settings
     Profile/      below iOS 26, the lists a profile opens (Followers, Following, playlists): UIKit's bar with the back
                   button on a glass circle, the title on a glass capsule and Spotify's dark blur behind the bar hidden
                   while such a page is on top; the page that adds playlists to the profile has that bar without a capsule
@@ -846,12 +881,32 @@ Redesigned:
                   app lays one out: the cover full bleed across the top dissolving into the page's field with no seam,
                   the title, the creator and the length centered under it, one row of glass controls (shuffle, a
                   Play capsule taking its glyph and its word from Spotify's own button, and Add or Download when Spotify supplies them), the find bar
-                  and the curation pills collapsed on iOS 26 and later, and the track rows on the field with a hairline
-                  between them (Playlist.h lists its files). Below iOS 26 the curation row retains Spotify's layout
+                  and the curation pills collapsed on iOS 26 and later (Glass playlist chips keeps them), and the track
+                  rows on the field with a hairline between them (Playlist.h lists its files). Below iOS 26 the curation row retains Spotify's layout
                   and uses Legacy Glass. Sort and Mix, the two of those pills the ⋯ menu does not already offer,
                   are put on that menu's own sheet instead, above Spotify's rows, and fire Spotify's own buttons.
+                  Glass playlist chips (the Library page of Mod Settings from iOS 26, `spotifyglass.redesign.playlist.glassChips`,
+                  off until switched on, read at launch) puts Liked Songs' genres on Liquid Glass, padded as the
+                  library's filter chips are, and keeps a playlist's row of Add, Mix, Video and Edit, on glass too
+                  (PlaylistChipsGlass.x). A picked genre stays Spotify's solid green; the ✕
+                  that clears it and "Make this a playlist" are glass. Picking or clearing, the picked genre slides to
+                  its place on one spring with the button riding after it, and a cleared one fades from green to glass.
+                  Right to left, the genres' widths, places and motion stay Spotify's.
+                  Glass add buttons (the same page, from iOS 26, `spotifyglass.redesign.playlist.glassAddButtons`, off until
+                  switched on, read at launch) puts the square of a playlist's Add songs row (PlaylistAddSongs.x) and of
+                  Local Files' Import row (Album/AlbumLocalRows.m) on Liquid Glass, with a cover's corners.
+                  Local Files is treated the same way, with a cover drawn here (its Library tile, a folder on navy).
+                  Spotify 9.2.10 gives some accounts a Local Files on the album page's template instead (imports, a find row and
+                  no cover): Album/AlbumHeader.x gives that one the same drawn cover (Kit/SGRDrawnCover.h),
+                  and Album/AlbumLocalRows.m places its rows as a playlist's, the badges first on the second line.
+                  Liked Songs has no cover in Spotify's header: its header is given the height a cover takes
+                  (`-headerHeight` of its own header controller class) and Spotify's Liked Songs picture, downloaded once from
+                  misc.scdn.co and cached, is drawn as a playlist's cover is.
                   The page of the songs the user liked by one artist (CollectionArtist) is Liked Songs' header kit
-                  with no cover and goes through the same files: the neutral field, the wash and the bar's scrim
+                  with no cover and goes through the same files: the artist's photo for a cover, found through
+                  Spotify's public oEmbed by the id in the page's link and kept a week in Caches, with the header's height
+                  constraints raised for it (`SGRPlaylistArtistFit`), under the name how many songs and releases
+                  the list holds, worded as the artist page's "You liked" row, the first song as far under Play as an album's, the wash and the bar's scrim
                   gone, the one row of shuffle, Play and download, and its rows as the playlist's are. Its pinned ⋯
                   opens the system menu, as every other redesigned page's does. Its download button is the plain one, not the Granular one, so its state is read from its
                   owner's `currentStatus`, whose cases are its own (none, waiting, downloading, downloaded); it keeps no
@@ -888,24 +943,41 @@ Redesigned:
                   the Albums page's Animated covers switch on; otherwise its first frame shows. Apple Music's animated cover is not fetched or played
                   for an album with a picture or a video of its own; the player,
                   Home, Search and the Library keep Spotify's cover. Without an own cover, and with animated covers
-                  on, the same menu has Animated cover: a sheet of the album's editions in Apple Music's catalog that
+                  on, the cover's menu has Animated cover: a sheet of the album's editions in Apple Music's catalog that
                   each have an animated cover (SGMotionAlbumEditions, one search when the sheet is asked for), and the
                   one picked is kept per album (spotifyglass.motion.editions) and shows wherever the album's animated
-                  cover does. A track's artist line
+                  cover does. A long press of the album's name offers Choose logo, which puts a picture the user picks in
+                  the name's place, handled as an artist's (Kit/SGRLogo.h, described under Artist/). Apple Music has no
+                  such logos for albums. A track's artist line
                   goes where it only repeats the album's artist (with the guests the title names after "feat." and the
-                  like), its explicit badge drawn after the title instead (AlbumCredits.m decides, checked on the Mac
+                  like), its explicit badge drawn after the title instead, or left on the second line where the title is too long for it (AlbumCredits.m decides, checked on the Mac
                   by harness/album-credits/; a switch on the Albums page; from Spotify 9.1.90 the row's views are others, the
                   artists the label RetrievalRowElementUI.Subtitle.Label and the badge an ExplicitBadge, and
-                  AlbumRows.x reads those once a row has them). Under the tracks
+                  AlbumRows.x reads those once a row has them). With the Albums page's Play counts switch on (off until
+                  switched on), that second line has how often the track was played on Spotify, before the artists where
+                  they still show (AlbumCounts.m; the counts are from Shared/SpotifyMetadata/, asked for once per album
+                  and launch, and matched to a row by the track's id, which ends the identifier of the row's ⋯). Under the tracks
                   everything the server sends is dropped -- more by the artist, videos, concerts, merch, you might also
-                  like, and whatever it adds next -- but the album's own line and its copyright, each section back
+                  like, and whatever it adds next -- but the album's own line and its copyright. Between the two is
+                  what Apple Music's editors wrote about the album, a line or two with the whole text in a sheet at a tap,
+                  and the album's genre comes before the kind in the header (AlbumNote.m; the switch Album notes, on until
+                  switched off). Both come from the catalog search the animated cover makes, one search for the two, in
+                  the US catalog, so in English. Each dropped section is back
                   once its switch on the Albums page is off (told apart by its English heading; in another
                   language Everything else covers them all; Album.h lists its files). A podcast's episode page is the same template, so it is given the same field, and what it
                   paints over it is taken off. A podcast show's page uses the album page's template too, but Spotify
                   gives it no Play, Shuffle or Add to library button. The row of buttons under its title is, in
                   order, a gear that opens Spotify's settings page for the show, a Follow capsule that reads Follow
                   or Following (Spotify's own text), and a bell for new-episode notifications, drawn filled while
-                  they are on. Laid out on the Mac against harness/album/
+                  they are on. Its cover is always the square the Library's Local Files has, whatever Full bleed covers
+                  says, because podcast artwork carries the name up to its edges; Spotify loads it small, so the large one is asked for by the
+                  show's URI (SGSpotifyShowCover). ShowPage.x draws the page's tabs as a segmented control, tints the
+                  trailer's card, and lays out an episode's row: the plays and the date over the title, the length on
+                  a play button at the leading edge, the other buttons at the trailing edge, and the row shorter by
+                  the line that left. To shorten a row, change the constraint that pins its foot to its cell's, never
+                  its frame: a held frame makes UIKit lay the cell out without end during a sheet's animation, and the
+                  app hangs. The header's buttons were laid out on the Mac against
+                  harness/album/, the rest on the simulator
     Artist/       the artist page on the same field and header (Artist.h lists its files), whose one row is a glass "i"
                   that opens About (Spotify's own spotify:artist:<id>:about link), a round white Play drawn play or
                   pause by the player's context (the artist's own, or its popular tracks' list, which ends in artist_<id>; not its radio), and Follow, no shuffle; its Music / Video / Merch
@@ -917,10 +989,10 @@ Redesigned:
                   heading and spacer (ArtistSections.x). Laid out on the simulator against harness/artist/, whose
                   recorded artist has no countdown. With the Artist logos switch on, the header draws the artist's logo in place of the name, as Apple Music
                   shows it (fetched by SGMotionArtistLogo; ArtistHeader.x). With that switch on, a long press of the name
-                  or the logo offers Choose logo and, once the user has chosen one, White logo (a check mark: the logo is drawn with its shape in white, for one too dark to read; kept per artist in spotifyglass.redesign.artist.logo.white, the file unchanged) and Remove logo. The chosen picture comes
+                  or the logo offers Choose logo and, once the user has chosen one, White logo (a check mark: the logo is drawn with its shape in white, for one too dark to read; kept per artist or album in spotifyglass.redesign.artist.logo.white, the file unchanged) and Remove logo. The chosen picture comes
                   through Kit/SGRPhotoPick.h. On iOS 17 and later Vision takes its background off; below that, or when
                   Vision finds no subject, the picture is kept whole. It is then cropped to its pixels that are not
-                  transparent and kept as Application Support/Vitrine/Logos/<artist id>.png (ArtistLogo.m), its longest
+                  transparent and kept as Application Support/Vitrine/Logos/<artist id>.png (Kit/SGRLogo.m), its longest
                   side 1024 px at most. The id is the base-62 part of the page's spotify:artist: URI (SGRArtistID). A logo
                   the user chose is shown instead of Apple Music's. Each artist page checks once whether that file exists,
                   and not at all with the switch off
@@ -955,7 +1027,7 @@ App:
                    page offers both again. Environment.m says once per install state, a few seconds in, when
                    EeveeSpotify is injected too (a dyld image named so, or its settings page's Swift class), or the
                    installed Spotify version is outside both lists in Onboarding.h. SGSpotifySupportedVersions lists
-                   9.2.4 (the target version), 9.1.78, 9.1.88 and 9.1.90. SGSpotifyLikelyWorksVersions lists 9.2.0, 9.2.2 and 9.2.6.
+                   9.2.10 (the target version) and 9.1.90. SGSpotifyLikelyWorksVersions lists 9.2.0, 9.2.2, 9.2.4 and 9.2.6.
                    Environment.m also reports when a redesign below iOS 26 did not start or when the install lacks the app
                    changes the IPA build makes, as with a .deb injected by hand: Spotify's own glass opt-out set (9.1.88's
                    UIDesignRequiresCompatibility, under the redesign), or NSSupportsLiveActivities or MusicHapticsSupported
@@ -1158,7 +1230,7 @@ line that is right as it is says why in a comment on the line before, in the for
 `// display link: 60 Hz (<why>)`.
 
 On every pull request and push to main, .github/workflows/checks.yml runs both scripts,
-`scripts/check-languages.py` and every C test in scripts/tests/ on Linux: dsp-filters.c holds the Graphic EQ,
+`scripts/check-languages.py` and every C test in scripts/tests/ on Linux: accent-presets.c checks the accent color constants in SGPrefs.h, dsp-filters.c holds the Graphic EQ,
 DDC and equalizer math of SGDSPFilters.m to what SGDSPFilters.h promises, with scripts/tests/shim standing in for
 Accelerate, and translation-language-codes.c checks SGTranslationCodes.h. A pull request is also built on a Mac
 as release.yml builds main, with an empty flag table in place of the one read from Spotify, and runs the
@@ -1239,39 +1311,77 @@ Spotify behind a symbol on a tile of its own color, gray chevrons and footnote h
 page. It sorts every
 setting by the part of Spotify it changes, so a part's glass, its hide switches and its flags sit on
 one page, the mod's own rows first and Spotify's flags below them or on a sub page named after what
-they change. Its main page groups the rows by what they are, in cards with no headings as Settings has its own,
-under the signing and environment warnings: Redesigned UI, Appearance and Tab bar, with a restart note; Home (Home &
-Library in the native look), Player, Lyrics, Albums and Artists; Karaoke, Spatial voice (where the iPhone reads headphone
-motion), Audio effects, AutoMix, Live Activity, AirPods gestures and Listening stats; Lock screen, Vibrations and Premium, ads &
-privacy; Labs and All flags; App language (see App language below) and Mod. After an update the rows named in `App/Pages.m`'s `SGSettingsNewPages` (edited at each
+they change.
+
+The main page (`modSettingsPage` in App/ModSettings.x) groups its rows under headings:
+
+| Heading | Rows |
+|---|---|
+| Look | Redesigned UI, Appearance, Tab bar, App language |
+| Screens | Home, Search, Library, Albums, Artists (redesign); Home & Library (native look); Player, Lyrics and DJ (both) |
+| Sound | Karaoke, Spatial voice (where the iPhone reads headphone motion), Audio effects, AutoMix, Vibrations |
+| Outside Spotify | Lock screen, Live Activity (iOS 17 and later), AirPods gestures |
+| Advanced | Premium, ads & privacy; Labs; All flags |
+| More | Listening stats, Mod |
+
+Above them, with no heading, come warnings when there are any: a signature under which the lock screen cannot open
+Spotify (`SGSigningWarningRow`), another Spotify mod injected too (EeveeSpotify), an unsupported Spotify version, an install without the IPA
+build's app changes, or files left behind by Chroma, another mod (`SGEnvironmentWarningRows`). The page has a search field; under each
+result it shows the pages that lead to the setting.
+
+A row whose page is mostly one setting shows it beside the chevron: the player's background and the lyrics' look (the
+redesign only), the lock screen's artwork (iOS 26 and later), On or Off for a feature, the language and the version.
+The row's `value` block gives the text (the Player row in App/ModSettings.x is an example). The page runs it every
+second, so keep it to reading what is stored.
+
+Six pages have a live preview over their rows: the redesign's Player and Lyrics, Live Activity, Vibrations, Karaoke and
+Spatial voice. Such a page calls `[self leadWithPreview:preview below:@[control, note]]` (`Settings/SGModPage.h`) in
+`viewDidLoad`. The preview is pinned under the navigation bar, and the rows fade out as they pass under it. The views given
+as `below` sit between the preview and the first row and scroll away with the rows; pass nil for none. The preview is not
+pinned, and scrolls away too, when it is taller than 56% of the room between the bars or while VoiceOver or Switch Control
+is on. When the page scrolls to a row by itself (a search result, or the switch a gray row waits on), the row stops clear of
+the preview. A pinned preview keeps running for as long as the page is open, so keep what it does each second cheap.
+
+A glass bar at the bottom of the settings pages (`Settings/SGRestartBar.m`) counts the settings that differ from what
+Spotify was launched with. Its Restart button asks, then closes Spotify. The bar is hidden while the main page is being
+searched, and pages presented in a sheet have none. To make a setting count:
+
+- A switch or choice row: give its page or section the note `SGRestartNote`, which counts every row in it. If the note has
+  other words, wrap each row that waits in `SGNeedsRestart(row)`.
+- A row under `SGRestartNote` that applies at once: wrap it in `SGAppliesAtOnce(row)`, and it is not counted.
+- A menu row, or a page that stores its setting itself (Font, App language, the accent color): call `SGRestartWillChange`
+  (`Core/SGPrefs.h`) just before the write. It keeps the value from launch, so a setting put back stops counting.
+- A Spotify flag set through `SGSetFlagOverride`: nothing to do.
+
+After an update the rows named in `App/Pages.m`'s `SGSettingsNewPages` (edited at each
 release, for the version in `SGSettingsNewVersion`: the release the list ships in, which is the version after the one in
-version.txt at the time of editing) wear a "New" capsule until the page is opened, kept in `spotifyglass.settingsNewSeen`;
-a fresh install, search results, and a row with a value or too narrow for the capsule show none. It is checked in the simulator
+version.txt at the time of editing) wear a "New" capsule right after the title until the page is opened, kept in `spotifyglass.settingsNewSeen`;
+a fresh install, search results, and a row whose title and value leave no room for the capsule show none. It is checked in the simulator
 against harness/mod-settings/. The Appearance page has, in the native look, AMOLED (the redesign is always black), then the stored look's Accent color
-preset, a pull-down of Spotify, Apple Music and Custom read off the color stored (a color set before the presets
-existed reads as Custom, Apple Music's red as Apple Music), and Accent color, the hex and a swatch of the color in
+preset, a pull-down of Spotify, Apple Music, Apple Music (Classic) and Custom read off the color stored (a color set before the presets
+existed reads as Custom, Apple Music's blue as Apple Music, its classic red as Apple Music (Classic)), and Accent color, the hex and a swatch of the color in
 effect, which opens the system picker in a sheet that stores only from its checkmark, as Custom. The custom color is
 kept aside while a preset is in place, so Custom brings it back. From iOS 26 the redesign's page then has a Liquid Glass section (`SGRGlassSection`):
 Glass, Regular or Clear (`spotifyglass.redesign.glassStyle`, 0 Regular, 1 Clear), Tint glass (`spotifyglass.redesign.glassTint`, a 20% tint of the
 accent color) and Glass reacts to touch (`spotifyglass.redesign.glassTouch`, sets `UIGlassEffect.interactive`, which reacts only where the glass view itself takes touches: the SponsorBlock toast and the capsule that confirms an album added to the queue (`SGAlbumQueueNotice`); every other pane has `userInteractionEnabled` off); all default off or Regular.
 `Redesigned/Kit/SGRGlassLook.x` reads them once at launch, so a change shows after a restart, and passes them to
-`SGGlassSetLook` (`Core/SGGlass.h`), which `SGGlassEffect()` applies. Glass made outside `SGGlassEffect()` ignores them (the Search category cards, one pane of the welcome tour), and so does the tab bar, whose glass UIKit draws. Last come the Font, under either look and on any
+`SGGlassSetLook` (`Core/SGGlass.h`), which `SGGlassEffect()` applies. Glass made outside `SGGlassEffect()` ignores them (the Search category cards, one pane of the welcome tour), and so does the tab bar, whose glass UIKit draws. Then comes the Font, under either look and on any
 iOS, below 26 too, a page of its own with each choice drawn in itself: Default (Spotify's), San Francisco, SF
 Rounded, New York and SF Mono; More fonts, the families iOS carries of a fixed few (Avenir Next to American
 Typewriter), each weight taken as the family's nearest face; and Your fonts, the files of one family (.ttf, .otf, .ttc or .otc, picked
 together) added from Files, refused when their faces name more than one family, copied to Application Support/Vitrine/Font
 and registered again at each launch, each weight taken as the family's nearest face, Spotify's font coming back when
 the files are gone. Swiping the row deletes the family. An import from before families (one file under
-spotifyglass.font.file) moves to spotifyglass.font.files and the family name on first use. Then the App icon. Everything on the page applies after a restart. Redesigned UI, the main page's
+spotifyglass.font.file) moves to spotifyglass.font.files and the family name on first use. Last is the App icon. Everything else on the page applies after a restart. Redesigned UI, the main page's
 first row, is the one switch between the two looks (see Layers): it glows (Settings/SGGlowSwitch), its ⓘ says what
 it changes, and flipping it offers to restart Spotify. The pages show only what the stored look has: a page opened
 after flipping the switch already shows what the restart will bring, and the main page swaps Home & Library for
-Albums and Artists as it is flipped. Tab bar: the tab editor of the stored look, each with
+the redesign's Home, Search, Library, Albums and Artists as it is flipped. Tab bar: the tab editor of the stored look, each with
 its own list of tabs. Lyrics, on the main page of its own: in the redesign a live preview of the lyrics first, with the presets of their look
 under it and their sliders in a sheet (Text size, Line spacing, Blur, Glow, Wave), applying at once; then Karaoke, then the ordered list of lyrics sources,
 lyrics for every track, naming the source in the redesign, the lock screen, and glass lyrics in the native look; in
 the redesign also which of the lyrics, their pronunciation and their translation is set largest, Romanized lyrics
-(applied at once), and the translation's language. Karaoke, under either look, on the main page and as Lyrics' first row, the row reading out On,
+and Highlight rhymes (both applied at once), and the translation's language. Karaoke, under either look, on the main page and as the first row of Lyrics, the row reading out On,
 Off or how far the voice model's download has come, kept up to date while the page shows: Karaoke's switch, which turns
 the mic on and off at once, a card at its top (SGSingCard.m: the song, what Karaoke is doing, a tap saying more, the vocals
 and the rest traced live from the engine's loudness, Karaoke running on the playing song while they show even at As sung, still under Reduce Motion, play and pause, and a tall Vocals slider
@@ -1284,7 +1394,7 @@ among its states, and its removal; and Remove the other model, with its size, wh
 model with the full one, is on the iPhone), Toggle from lyrics (the redesign's mic, on until switched off, issue #12),
 Ignore heat warnings, and under Advanced Runs on (Automatic: the Neural Engine
 beside the CPU; CPU only) and Prepare after updates, all applying straight away. Lock screen, on the main
-page under either look, opens the lock screen widget's page, titled Lock screen: Widget (the line in place of the artist,
+page under either look, opens the lock screen widget's page, titled Lock screen: Widget (the line in place of the artist, Artist in the title, which makes the title "Song · Artist" while a line is in the artist's row,
 its translation in the line's place,
 and Spotify's like and dislike buttons' flag, locked off while the star is on) then Artwork (Off, Moving artwork, Lyrics,
 Every song or Moving artwork with lyrics, the lyrics' style, Still or Animated, Translation under the line, Switch with the star, the sources and Low Data Mode; below iOS 26
@@ -1338,7 +1448,7 @@ the effects' switch with what the engine is doing under it, Presets (built-in on
 and deleted there) and Headphones (AutoEq's corrections, searched and applied to the Graphic EQ, with Use for <the
 output playing now> keeping the pick for that output and the remembered outputs listed, a swipe removing one), either of which
 turns the effects on, then a card per effect, each opening out into its sliders, choices, curve or file library
-while its switch is on (Reverb has its Room and its Amount, the amount the player's ⋯ menu also sets), everything
+while its switch is on (Reverb has its Room and its Amount, the amount the player's ⋯ menu also sets; Ambient sound its Sound and its Level), everything
 applying as it changes; Output control's Balance slider (L 100 to R 100, catching on Center) is for the output playing now, named under it; the row reads out Off, On or how many effects are on. Home & Library, in the native look only:
 the Gradient page (the wash behind the top of Home in one of eight colors, at three strengths and
 four heights) and the Home flags, the parts of Home to hide including the DJ button and badge, the
@@ -1397,7 +1507,7 @@ in the simulator against harness/addtab/ (`navbar`, `icons`, `off`, `hide`, `edi
 
 ### App language
 
-App language, on the main page of Mod Settings above Mod, picks the language the settings pages are shown in.
+App language, under Look on the main page of Mod Settings, picks the language the settings pages are shown in.
 The choice is stored under `spotifyglass.language` (`SGKeyLanguage`) as a language code (`en` for English). With nothing
 stored the page shows Automatic (picking Automatic removes the key), which follows the language Spotify itself is shown in: the first of `NSBundle.mainBundle.preferredLocalizations`,
 and English when there is no translation for that language. A regional form uses its language's translation
@@ -1416,7 +1526,7 @@ no line for it. The lookup is by the exact English text. These places call it:
 - SGModPage (Settings/SGModPage.m), for everything a row built from Settings/SGModPage.h shows: its title,
   subtitle, ⓘ text, value, choices and menu, and the page's title and section footers.
 - `SGNote` (the gray note above or below a page) and `SGSectionHeader`, both in Settings/SGPageStyle.m.
-- `SGOfferRestart`, the restart alert.
+- `SGOfferRestart`, the restart alert, and `Settings/SGRestartBar.m`, the restart bar.
 - Settings search (App/ModSearchPage.m), which finds a row by its English text and by the text shown.
 
 So a page built from those rows is translated with no code of its own. Code that draws its own text must call
@@ -1461,7 +1571,8 @@ build. On the simulator that is under
    `SGFlagRow`/`SGChoiceRow`/`SGSliderRow` (Settings/SGModPage.h), and put it on the page of the part of
    Spotify it changes in `App/Pages.m` or `App/ModSettings.x`. Write its text in English and add each line to
    every table in `Core/Languages/`. Rows from SGModPage.h are translated when drawn; text the feature draws itself
-   goes through `SGL()` (see App language).
+   goes through `SGL()` (see App language). A setting read once at launch counts in the restart bar (see Mod Settings):
+   give its page or section `SGRestartNote`, or its row `SGNeedsRestart`.
 5. `make install`. Log lines are prefixed `[spotifyglass]`. A FLEX build serves the visible screen's
    tree on the phone's port 8085, which `make trees` reaches over USB through iproxy.
 

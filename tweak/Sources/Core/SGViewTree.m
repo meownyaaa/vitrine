@@ -165,6 +165,15 @@ UIView *SGFindIdentifier(UIView *root, NSString *prefix, const void *key) {
     return SGFindRemembered(root, key, ^BOOL(UIView *v) { return [v.accessibilityIdentifier hasPrefix:prefix]; });
 }
 
+UIView *SGCellContent(UIView *cell) {
+    for (UIView *sub in cell.subviews) {
+        if (!SGClassEndsWith(sub.class, @"ElevatedContentProxyView")) continue;
+        Ivar ivar = class_getInstanceVariable(sub.class, "elevatedView");
+        return (ivar ? object_getIvar(sub, ivar) : nil) ?: cell;
+    }
+    return cell;
+}
+
 void SGFindIdentifiers(UIView *root, NSUInteger count, NSString *const prefixes[], const void *const keys[], UIView *__strong out[]) {
     SGFindRememberedAll(root, count, keys, ^BOOL(NSUInteger i, UIView *v) { return [v.accessibilityIdentifier hasPrefix:prefixes[i]]; }, out);
 }
@@ -178,10 +187,10 @@ void SGStripBackgrounds(UIView *view) {
     Class cls = view.class;
     // The karaoke views paint nothing to strip and hold a label for every word in sight.
     if (SGClassNamed(cls, @"SGRKaraoke")) return;
-    if (!SGKeepsColor(view)) view.layer.backgroundColor = NULL;
-    if ([view.layer isKindOfClass:CAGradientLayer.class] || SGClassNamed(cls, @"GradientView")) view.hidden = YES;
+    if (!SGKeepsColor(view) && view.layer.backgroundColor) view.layer.backgroundColor = NULL;
+    if (!view.hidden && ([view.layer isKindOfClass:CAGradientLayer.class] || SGClassNamed(cls, @"GradientView"))) view.hidden = YES;
     for (CALayer *layer in view.layer.sublayers) {
-        if ([layer isKindOfClass:CAGradientLayer.class]) layer.hidden = YES;
+        if (!layer.hidden && [layer isKindOfClass:CAGradientLayer.class]) layer.hidden = YES;
     }
     for (UIView *sub in view.subviews) SGStripBackgrounds(sub);
 }

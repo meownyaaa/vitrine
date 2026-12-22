@@ -153,7 +153,7 @@ static void paintImageView(UIImageView *view) {
 static void paintBackground(UIView *view) {
     UIColor *original = objc_getAssociatedObject(view, &kOriginalKey);
     UIColor *current = view.backgroundColor;
-    if (!original && !SGRPlayerAccentLike(current)) return;
+    if (!original && (!current || current == UIColor.clearColor || !SGRPlayerAccentLike(current))) return;
     if (!original) {
         original = current;
         objc_setAssociatedObject(view, &kOriginalKey, original, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -284,7 +284,7 @@ static BOOL findBarButtons(UIView *bar) {
         if (![inner isKindOfClass:UIImageView.class] || objc_getAssociatedObject(inner, &kObservedKey)) return;
         objc_setAssociatedObject(inner, &kObservedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         // The tint set back reports too, and stops there: the image is the tint made for this cover.
-        SGRObserveImage((UIImageView *)inner, ^(UIImageView *changed) { paintImageView(changed); });
+        SGRObserveImage((UIImageView *)inner, NULL, ^(UIImageView *changed) { paintImageView(changed); });
     });
     return foundConnect || foundLike;
 }
@@ -319,9 +319,11 @@ void SGRPlayerSetCoverAccent(UIColor *cover) {
     %orig;
     if (sg_cover < 0 && !objc_getAssociatedObject(self, &kTintedKey)) return;
     UIView *stack = sg_stack, *bar = sgr_nowPlayingRoot, *button = (UIView *)self;
+    UIWindow *window = button.window;
+    if (!window) return;
     // A descendant shares the stack's window, so a button in another (or the stack off screen) skips the walk up.
-    if (stack && button.window == stack.window && [button isDescendantOfView:stack]) SGRPlayerPaintCover(button);
-    else if (bar && (isBarButton(button) || isBarButton(button.superview)) && [button isDescendantOfView:bar]) paintTree(button);
+    if (stack && window == stack.window && [button isDescendantOfView:stack]) SGRPlayerPaintCover(button);
+    else if (bar && window == bar.window && (isBarButton(button) || isBarButton(button.superview)) && [button isDescendantOfView:bar]) paintTree(button);
 }
 %end
 

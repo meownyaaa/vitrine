@@ -3,6 +3,7 @@
 // kept until it is about to expire. Answers are kept for the launch, and an album's for a week on disk.
 #import "Core/SGCore.h"
 #import "AnimatedArtwork.h"
+#import "SGAlbumAbout.h"
 
 static NSString *const kTokenKey = @"spotifyglass.motion.token";
 static NSString *const kBrowse = @"https://music.apple.com/us/browse";
@@ -21,18 +22,36 @@ static NSMutableArray<void (^)(NSString *)> *sg_tokenWaiting;
 static const NSTimeInterval kAlbumAnswerLife = 7 * 24 * 3600;
 
 static NSURL *albumAnswersFile(void) {
-    NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-    return [caches URLByAppendingPathComponent:@"Vitrine/Motion/album answers.plist"];
+    static NSURL *file;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+        file = [caches URLByAppendingPathComponent:@"Vitrine/Motion/album answers.plist"];
+    });
+    return file;
 }
 
 // Key to {url: the address, "" for none; at: when it was asked}.
 static NSMutableDictionary<NSString *, NSDictionary *> *sg_albumAnswers;
 
+static void writeAlbumAnswersAsync(void) {
+    static dispatch_queue_t writeQueue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        writeQueue = dispatch_queue_create("spotifyglass.motion.answers", attr);
+    });
+    NSDictionary *snapshot = [sg_albumAnswers copy];
+    NSURL *file = albumAnswersFile();
+    dispatch_async(writeQueue, ^{
+        [NSFileManager.defaultManager createDirectoryAtURL:file.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        [snapshot writeToURL:file atomically:YES];
+    });
+}
+
 static void keepAlbumAnswer(NSString *key, NSURL *remote) {
     sg_albumAnswers[key] = @{@"url": remote.absoluteString ?: @"", @"at": NSDate.date};
-    NSURL *file = albumAnswersFile();
-    [NSFileManager.defaultManager createDirectoryAtURL:file.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-    [sg_albumAnswers writeToURL:file atomically:YES];
+    writeAlbumAnswersAsync();
 }
 
 static void setUp(void) {
@@ -269,8 +288,12 @@ static const NSTimeInterval kCatalogPause = 600;
 static NSDate *sg_catalogPausedUntil;
 
 static NSString *escaped(NSString *value) {
-    NSCharacterSet *unreserved = [NSCharacterSet characterSetWithCharactersInString:
-        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    static NSCharacterSet *unreserved;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unreserved = [NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    });
     return [value stringByAddingPercentEncodingWithAllowedCharacters:unreserved] ?: @"";
 }
 
@@ -343,6 +366,57 @@ static void lookUp(NSString *key, void (^done)(id value), void (^look)(void (^an
     });
 }
 
+#pragma mark - albums
+
+// The albums the catalog finds under the artist and the name; nil when it could not be asked. Not kept, as ten albums'
+// answers are large, but those who ask while it is out share it: an album's page asks for the cover and what is said.
+static void findAlbums(NSString *artist, NSString *album, void (^done)(NSArray *found)) {
+    NSString *term = [NSString stringWithFormat:@"%@ %@", artist, SGMotionSearchName(album)];
+    lookUp([@"found\n" stringByAppendingString:term], done, ^(void (^answer)(id, BOOL)) {
+        search(@"albums", term, @"editorialVideo", YES, ^(NSArray *found, BOOL answered) {
+            answer(answered ? found ?: @[] : nil, NO);
+        });
+    });
+}
+
+// The attributes of those that are the artist's album in some edition, the ones named `exact` first. Editions share a
+// key (Midnights and Midnights (3am Edition), clean and explicit), and only one of them may have what is looked for.
+static NSArray<NSDictionary *> *editionsIn(NSArray *found, NSString *artist, NSString *album, NSString *exact) {
+    NSString *artistKey = SGMotionNameKey(artist), *albumKey = SGMotionNameKey(album);
+    NSMutableArray *named = [NSMutableArray array], *others = [NSMutableArray array];
+    for (id result in found) {
+        id attributes = dig(result, @"attributes"), name = dig(attributes, @"name");
+        if (![name isKindOfClass:NSString.class] || !sameArtist(artistKey, SGMotionNameKey(dig(attributes, @"artistName")))) continue;
+        if ([plain(name) isEqualToString:plain(exact)]) [named addObject:attributes];
+        else if ([SGMotionNameKey(name) isEqualToString:albumKey]) [others addObject:attributes];
+    }
+    return [named arrayByAddingObjectsFromArray:others];
+}
+
+void SGMotionAlbumAbout(NSString *artist, NSString *album, void (^done)(SGAlbumAbout *about)) {
+    if (!SGMotionNameKey(artist).length || !SGMotionNameKey(album).length) {
+        done(nil);
+        return;
+    }
+    NSString *key = [NSString stringWithFormat:@"about\n%@\n%@", SGMotionNameKey(artist), plain(album)];
+    lookUp(key, done, ^(void (^answer)(id, BOOL)) {
+        findAlbums(artist, album, ^(NSArray *found) {
+            // By the album's own name, not the edition chosen for its cover. Another edition's genre is the album's too, but
+            // its note tells of what that edition adds, so a note comes from the same name or from one with no edition.
+            SGAlbumAbout *best = nil;
+            for (NSDictionary *attributes in editionsIn(found, artist, album, album)) {
+                NSString *name = attributes[@"name"];
+                BOOL edition = [name rangeOfString:@"[(\\[]" options:NSRegularExpressionSearch].location != NSNotFound;
+                SGAlbumAbout *about = [SGAlbumAbout aboutIn:attributes];
+                if (edition && ![plain(name) isEqualToString:plain(album)]) about = about.genreAlone;
+                if (about && (!best || about.teaser)) best = about;
+                if (best.teaser) break;
+            }
+            answer(best, found != nil);
+        });
+    });
+}
+
 #pragma mark - album covers
 
 static NSString *videoOf(NSDictionary *editorialVideo, SGMotionShape shape) {
@@ -400,25 +474,15 @@ void SGMotionAlbumCover(NSString *artist, NSString *album, SGMotionShape shape, 
     NSString *key = [NSString stringWithFormat:@"album\n%ld\n%@\n%@", (long)shape, artistKey, albumKey];
     // The remote file is what is kept: the store may drop its local copy later in the launch.
     lookUp(key, ^(NSURL *remote) { SGMotionFile(remote, done); }, ^(void (^answer)(id, BOOL)) {
-        NSString *term = [NSString stringWithFormat:@"%@ %@", artist, SGMotionSearchName(album)];
-        search(@"albums", term, @"editorialVideo", YES, ^(NSArray *found, BOOL answered) {
-            if (!answered) {
+        findAlbums(artist, album, ^(NSArray *found) {
+            if (!found) {
                 answer(nil, NO);
                 return;
             }
-            // Editions share a key (Midnights and Midnights (3am Edition), clean and explicit), and only one of
-            // them may have the motion: the album of the same name first, then the first edition that has it.
-            NSString *video = nil, *exact = plain(chosenEdition(artist, album) ?: album);
-            for (int pass = 0; pass < 2 && !video; pass++) {
-                for (id result in found) {
-                    id attributes = dig(result, @"attributes");
-                    if (!sameArtist(artistKey, SGMotionNameKey(dig(attributes, @"artistName")))) continue;
-                    id name = dig(attributes, @"name");
-                    if (pass == 0 ? ![name isKindOfClass:NSString.class] || ![plain(name) isEqualToString:exact]
-                                  : ![SGMotionNameKey(name) isEqualToString:albumKey]) continue;
-                    video = videoOf(dig(attributes, @"editorialVideo"), shape);
-                    if (video) break;
-                }
+            NSString *video = nil;
+            for (NSDictionary *attributes in editionsIn(found, artist, album, chosenEdition(artist, album) ?: album)) {
+                video = videoOf(attributes[@"editorialVideo"], shape);
+                if (video) break;
             }
             NSURL *master = video ? [NSURL URLWithString:video] : nil;
             SGLog(@"motion: %@ by %@ has %@", album, artist, master ? @"an animated cover" : @"no animated cover");
@@ -444,27 +508,22 @@ void SGMotionSetAlbumEdition(NSString *artist, NSString *album, NSString *editio
         [sg_waiting removeObjectForKey:kept];
         [sg_albumAnswers removeObjectForKey:kept];
     }
-    [sg_albumAnswers writeToURL:albumAnswersFile() atomically:YES];
+    writeAlbumAnswersAsync();
 }
 
 void SGMotionAlbumEditions(NSString *artist, NSString *album, void (^done)(NSArray<NSString *> *names)) {
-    NSString *artistKey = SGMotionNameKey(artist), *albumKey = SGMotionNameKey(album);
-    NSString *term = [NSString stringWithFormat:@"%@ %@", artist, SGMotionSearchName(album)];
-    search(@"albums", term, @"editorialVideo", YES, ^(NSArray *found, BOOL answered) {
+    findAlbums(artist, album, ^(NSArray *found) {
         // Clean and explicit, or two regions' copies, carry one clip under one name: each clip and each name once.
         NSMutableArray<NSString *> *names = [NSMutableArray array];
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
-        for (id result in found) {
-            id attributes = dig(result, @"attributes"), name = dig(attributes, @"name");
-            if (![name isKindOfClass:NSString.class] || ![SGMotionNameKey(name) isEqualToString:albumKey]) continue;
-            if (!sameArtist(artistKey, SGMotionNameKey(dig(attributes, @"artistName")))) continue;
-            NSString *video = videoOf(dig(attributes, @"editorialVideo"), SGMotionTall);
+        for (NSDictionary *attributes in editionsIn(found, artist, album, album)) {
+            NSString *name = attributes[@"name"], *video = videoOf(attributes[@"editorialVideo"], SGMotionTall);
             if (!video || [seen containsObject:video] || [seen containsObject:plain(name)]) continue;
             [seen addObject:video];
             [seen addObject:plain(name)];
             [names addObject:name];
         }
-        done(answered ? names : nil);
+        done(found ? names : nil);
     });
 }
 

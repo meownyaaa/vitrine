@@ -2,6 +2,7 @@
 // owns it, in that feature's header, and starts with "spotifyglass.": Reset all settings on the Mod
 // page sweeps by that prefix and knows no key by name. The accessors here are what the hooks and the
 // pages share.
+#ifdef __OBJC__
 #import <Foundation/Foundation.h>
 
 // Set by the reset, after the sweep: an unset switch then reads off rather than the way the build
@@ -43,6 +44,15 @@ void SGSetFlagOverride(NSString *key, id value);
 // switch someone already flipped is still the one they get.
 void SGMigrateKey(NSString *from, NSString *to);
 
+// The settings Spotify runs with until it restarts. Whoever writes one calls the first just before the write: `value`
+// reads the setting as it is, and its first answer since launch is what Spotify runs with. The count is how many read
+// otherwise now, so a setting put back no longer counts. A flag's override is kept by SGSetFlagOverride itself.
+// Main thread only.
+void SGRestartWillChange(NSString *setting, id (^value)(void));
+NSUInteger SGRestartCount(void);
+// Run on the main queue after each such write, set by the bar that shows the count (Settings/SGRestartBar.m).
+extern void (^SGRestartMayHaveChanged)(void);
+
 // Quits Spotify so the hooks read the switches afresh on the next launch; the writes reach cfprefsd first.
 void SGRestartSpotify(void);
 
@@ -50,8 +60,12 @@ void SGRestartSpotify(void);
 // service handed this install, a counter, a timestamp, a cache, or the record of what it has already shown.
 // Such keys stay out of a settings export, are kept through an import, and are left out of the diagnostics.
 BOOL SGPrefsKeyIsInstallState(NSString *key);
+#endif
 
-// Apple Music's red, 0xRRGGBB, offered under either look's accent color.
+// Apple Music's current dark-mode blue (Assets.car UIAppearanceDark systemBlueColor; light mode is 0x0088FF, which
+// would need updating if Vitrine or Spotify ever supports light appearance) and classic red, 0xRRGGBB, offered under
+// either look's accent color.
+#define SGAppleMusicBlue 0x0091FF
 #define SGAppleMusicRed 0xFA2D48
 // Spotify's own green, the token either look's accent replaces.
 #define SGSpotifyGreen 0x1ED760

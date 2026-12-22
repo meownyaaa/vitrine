@@ -1,6 +1,7 @@
 #import "Core/SGLRU.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <NaturalLanguage/NaturalLanguage.h>
+#import <os/lock.h>
 #import <Security/Security.h>
 #import "Core/SGCore.h"
 #import "Settings/SGModPage.h"
@@ -165,7 +166,7 @@ static NSString *geminiAnswer(NSDictionary *reply, NSString *speaker, NSString *
 }
 
 // A server URL as typed or stored: http or https with a host, no user, password or query (which could carry a
-// secret into the log and the key row), and without /chat/completions if it was pasted whole.
+// secret into the log and the messages), and without /chat/completions if it was pasted whole.
 NSString *SGAIServerIn(NSString *text) {
     NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSURLComponents *url = trimmed.length ? [NSURLComponents componentsWithString:trimmed] : nil;
@@ -277,9 +278,9 @@ static const SGAIProvider kProviders[] = {
     {@"gemini", @"Gemini", @"Google", @"Vitrine.Gemini",
      @"Translate with Gemini sends the song's lyrics to Google, on your own key from Google AI Studio. The key stays on this iPhone.",
      @"Answer with a JSON array of the {count} translations as strings.",
-     // Default to Gemini 4 Hydrogen (highest lyric/idiom accuracy on free-tier keys with thinkingLevel=low),
-     // followed by 3.6 Flash (fastest reliable GA Flash), 3 Flash Preview, and 3.5 Flash Lite (fastest overall).
-     {@"gemini-4-hydrogen", @"gemini-3.6-flash", @"gemini-3-flash-preview", @"gemini-3.5-flash-lite"}, {@"4 Hydrogen (Recommended)", @"3.6 Flash", @"3 Flash Preview", @"3.5 Flash Lite"},
+     // Default to Gemini Helium (GA 2026-12-18, free tier, succeeds 4 Hydrogen), then 4 Hydrogen, 3.6 Flash (fastest
+     // reliable GA Flash) and 3.5 Flash Lite (fastest overall).
+     {@"gemini-helium", @"gemini-4-hydrogen", @"gemini-3.6-flash", @"gemini-3.5-flash-lite"}, {@"Helium (Recommended)", @"4 Hydrogen", @"3.6 Flash", @"3.5 Flash Lite"},
      YES, {@"thinking"}, geminiRequest, geminiAnswer},
     {@"openai", @"OpenAI-compatible", nil, @"Vitrine.OpenAI",
      @"Sends the song's lyrics to the server below: OpenAI's own unless you name another, such as OpenRouter, or an "
@@ -338,24 +339,74 @@ static NSDictionary *keyQuery(const SGAIProvider *p, NSString *account) {
              (__bridge id)kSecAttrService: p->service, (__bridge id)kSecAttrAccount: account};
 }
 
+static os_unfair_lock sg_secretLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSString *, id> *sg_secretCache;
+
+static NSString *secretCacheKey(const SGAIProvider *p, NSString *account) {
+    return [NSString stringWithFormat:@"%@/%@", p->service, account];
+}
+
 static NSString *storedSecret(const SGAIProvider *p, NSString *account) {
+    NSString *cacheKey = secretCacheKey(p, account);
+    os_unfair_lock_lock(&sg_secretLock);
+    id cached = sg_secretCache[cacheKey];
+    os_unfair_lock_unlock(&sg_secretLock);
+    if (cached) return cached == NSNull.null ? nil : cached;
+
     NSMutableDictionary *query = [keyQuery(p, account) mutableCopy];
     query[(__bridge id)kSecReturnData] = @YES;
     query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
     CFTypeRef data = NULL;
-    if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &data) != errSecSuccess || !data) return nil;
-    NSString *value = [[NSString alloc] initWithData:(__bridge_transfer NSData *)data encoding:NSUTF8StringEncoding];
-    return value.length ? value : nil;
+    NSString *value = nil;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &data);
+    if (status == errSecSuccess && data) {
+        NSString *read = [[NSString alloc] initWithData:(__bridge_transfer NSData *)data encoding:NSUTF8StringEncoding];
+        if (read.length) value = read;
+    } else if (data) {
+        CFRelease(data);
+    }
+    if (status == errSecSuccess || status == errSecItemNotFound) {
+        os_unfair_lock_lock(&sg_secretLock);
+        if (!sg_secretCache) sg_secretCache = [NSMutableDictionary dictionary];
+        sg_secretCache[cacheKey] = value ? [value copy] : NSNull.null;
+        os_unfair_lock_unlock(&sg_secretLock);
+    }
+    return value;
 }
 
-static void storeSecret(const SGAIProvider *p, NSString *account, NSString *value) {
-    SecItemDelete((__bridge CFDictionaryRef)keyQuery(p, account));
-    if (!value.length) return;
-    NSMutableDictionary *item = [keyQuery(p, account) mutableCopy];
-    item[(__bridge id)kSecValueData] = [value dataUsingEncoding:NSUTF8StringEncoding];
-    item[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
-    OSStatus status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
-    if (status != errSecSuccess) SGLog(@"ai: the %@ %@ could not be kept (%d)", p->tag, account, (int)status);
+// errSecSuccess once `value` is kept, or gone when it is nil. A stored value is changed in place: deleted first, a
+// value that iOS then turns down would leave a key with no server, which is OpenAI's.
+static OSStatus storeSecret(const SGAIProvider *p, NSString *account, NSString *value) {
+    NSDictionary *query = keyQuery(p, account);
+    NSString *cacheKey = secretCacheKey(p, account);
+    if (!value.length) {
+        OSStatus deleted = SecItemDelete((__bridge CFDictionaryRef)query);
+        os_unfair_lock_lock(&sg_secretLock);
+        if (!sg_secretCache) sg_secretCache = [NSMutableDictionary dictionary];
+        sg_secretCache[cacheKey] = NSNull.null;
+        os_unfair_lock_unlock(&sg_secretLock);
+        return deleted == errSecItemNotFound ? errSecSuccess : deleted;
+    }
+    NSDictionary *kept = @{(__bridge id)kSecValueData: [value dataUsingEncoding:NSUTF8StringEncoding],
+                           (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly};
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)kept);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *item = [query mutableCopy];
+        [item addEntriesFromDictionary:kept];
+        status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
+    }
+    if (status != errSecSuccess) {
+        SGLog(@"ai: the %@ %@ could not be kept (%d)", p->tag, account, (int)status);
+        os_unfair_lock_lock(&sg_secretLock);
+        [sg_secretCache removeObjectForKey:cacheKey];
+        os_unfair_lock_unlock(&sg_secretLock);
+    } else {
+        os_unfair_lock_lock(&sg_secretLock);
+        if (!sg_secretCache) sg_secretCache = [NSMutableDictionary dictionary];
+        sg_secretCache[cacheKey] = [value copy];
+        os_unfair_lock_unlock(&sg_secretLock);
+    }
+    return status;
 }
 
 
@@ -1418,6 +1469,9 @@ void SGAIForgetKeys(void) {
         SecItemDelete((__bridge CFDictionaryRef)@{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
                                                   (__bridge id)kSecAttrService: kProviders[i].service});
     }
+    os_unfair_lock_lock(&sg_secretLock);
+    [sg_secretCache removeAllObjects];
+    os_unfair_lock_unlock(&sg_secretLock);
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"spotifyglass.lyrics.gemini.polled_ids"];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"spotifyglass.lyrics.gemini.polled_names"];
     translatorChanged();
@@ -1438,15 +1492,16 @@ static void fetchGeminiModels(void);
 static void askForKey(void) {
     const SGAIProvider *p = chosen();
     BOOL server = isOpenAI(p), stored = storedSecret(p, kKeyAccount) != nil;
-    NSString *message = [p->keyNote stringByAppendingString:@"\n\nCopy the key, then tap Paste Key."];
+    NSString *how = stored ? @"A key is saved. To replace it, copy the new key, then tap Paste Key." : @"Copy the key, then tap Paste Key.";
+    NSString *message = [NSString stringWithFormat:@"%@\n\n%@", p->keyNote, how];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%@ API key", p->name]
                                                                    message:message preferredStyle:UIAlertControllerStyleAlert];
     alert.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;   // over the dark settings, whatever the system's
     __weak UIAlertController *weakAlert = alert;
-    void (^saveServer)(void) = ^{
-        if (!server) return;
+    OSStatus (^saveServer)(void) = ^OSStatus {
+        if (!server) return errSecSuccess;
         NSString *url = SGAIServerIn(weakAlert.textFields.firstObject.text);
-        storeSecret(p, kServerAccount, [url isEqualToString:kOpenAIDefaultURL] ? nil : url);
+        return storeSecret(p, kServerAccount, [url isEqualToString:kOpenAIDefaultURL] ? nil : url);
     };
     UIAlertAction *paste = [UIAlertAction actionWithTitle:@"Paste Key" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         // A key copied with the quotes around it, as from a code sample, is turned down as it stands.
@@ -1455,16 +1510,17 @@ static void askForKey(void) {
         UIPasteboard *board = UIPasteboard.generalPasteboard;
         NSString *key = [board.string stringByTrimmingCharactersInSet:around];
         if (!key.length || [key rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) {
-            UIAlertController *none = [UIAlertController alertControllerWithTitle:@"No key on the clipboard"
-                                                                          message:@"Copy the API key, then tap Paste Key again."
-                                                                   preferredStyle:UIAlertControllerStyleAlert];
-            none.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-            [none addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
-            [SGTopController() presentViewController:none animated:YES completion:nil];
+            // Refused at iOS's paste prompt, the text reads as nil while the clipboard still says it has some.
+            if (!key && board.hasStrings) SGShowNotice(nil, @"The key was not pasted", @"iOS did not let Spotify read the clipboard. Tap Paste Key again, then Allow Paste.");
+            else SGShowNotice(nil, @"No key on the clipboard", @"Copy the API key, then tap Paste Key again.");
             return;
         }
-        saveServer();
-        storeSecret(p, kKeyAccount, key);
+        OSStatus status = saveServer();
+        if (status == errSecSuccess) status = storeSecret(p, kKeyAccount, key);
+        if (status != errSecSuccess) {
+            SGShowNotice(nil, @"The key was not saved", [NSString stringWithFormat:@"iOS could not keep it (error %d). It is still on the clipboard.", (int)status]);
+            return;
+        }
         if ([p->tag isEqualToString:@"gemini"]) fetchGeminiModels();
         
         // Left on the clipboard, Universal Clipboard would hand the key on to the user's other devices.
@@ -1511,10 +1567,11 @@ static NSInteger geminiModelWeightRank(NSString *modelID) {
     static NSArray<NSString *> *ordered;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // Quality & reliability first from live lyric benchmarks:
+        // Helium first as the newest GA model (not benchmarked on lyrics yet). Then, from live lyric benchmarks:
         // 4 Hydrogen leads idiom/poetic nuance (30/30 lines, free-tier compatible); 3 Flash Preview closely follows
         // on idioms; 3.6 Flash is the fastest reliable GA Flash (30/30 in ~2.2s); then 3.5 Flash, Lite, and stalling models.
         ordered = @[
+            @"gemini-helium",
             @"gemini-4-hydrogen",
             @"gemini-3-flash-preview",
             @"gemini-3.6-flash",
@@ -1551,7 +1608,7 @@ static void processFetchedGeminiModels(NSArray *models, const SGAIProvider *p) {
         if ([seen containsObject:name]) continue;
         [seen addObject:name];
         NSString *lower = name.lowercaseString;
-        if (![lower containsString:@"flash"] && ![lower containsString:@"hydrogen"]) continue;
+        if (![lower containsString:@"flash"] && ![lower containsString:@"hydrogen"] && ![lower containsString:@"helium"]) continue;
         if ([lower containsString:@"tts"] || [lower containsString:@"image"] || [lower containsString:@"banana"] ||
             [lower containsString:@"audio"] || [lower containsString:@"omni"] || [lower containsString:@"transcribe"] ||
             [lower containsString:@"realtime"]) continue;
@@ -1863,7 +1920,7 @@ NSArray<SGModRow *> *SGAITranslatorRows(void) {
     SGModRow *key = SGStatActionRow(@"API key", @"Translate any song from the lyrics' corner menu", ^NSString *{
         const SGAIProvider *p = chosen();
         if (!storedSecret(p, kKeyAccount)) return @"Off";
-        return isOpenAI(p) ? serverHost() ?: @"Server not usable" : @"Set";
+        return isOpenAI(p) && !serverHost() ? @"Server not usable" : @"Set";
     }, ^{ askForKey(); });
     SGModRow *prompt = SGStatActionRow(@"Translation prompt", @"What the AI translator is told to do with a song's lines",
                                        ^NSString *{ return storedString(SGKeyAIPrompt) ? @"Edited" : @"Default"; }, ^{
