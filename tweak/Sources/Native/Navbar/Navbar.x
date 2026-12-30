@@ -15,7 +15,12 @@
 //   at y 12.5 over an SPTEncoreLabel at y 35.
 #import "Core/SGCore.h"
 #import "Navbar.h"
+#import "Shared/Gestures/TapActions.h"
+#import "Shared/Haptics/Haptics.h"
+#import "Shared/Navigation/BarTabs.h"
 #import "Shared/Navigation/Links.h"
+#import "Shared/Navigation/StartPage.h"
+#import "Shared/Navigation/StockTabs.h"
 #import "Shared/Navigation/TabIcons.h"
 #import <objc/message.h>
 
@@ -71,7 +76,7 @@ static UIView *iconView(NSDictionary *entry) {
     _title.textColor = itemColor();
     [self addSubview:_title];
     [self applyEntry:entry];
-    [self addTarget:self action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
+    [self addTarget:self action:@selector(tapped:event:) forControlEvents:UIControlEventTouchUpInside];
     return self;
 }
 
@@ -111,6 +116,17 @@ static UIView *iconView(NSDictionary *entry) {
     self.alpha = highlighted ? 0.5 : 1;
 }
 
+// A tap the mod sends itself (forwardTap) comes with no event, and is no first of two. The native bar never lights a tab
+// of the mod's own, so each finger's tap on one opens its page and is felt.
+- (void)tapped:(id)sender event:(UIEvent *)event {
+    void (^open)(void) = ^{
+        [self open];
+        if (event) SGPlayTabFeedback();
+    };
+    if (event && SGTapWaits(SGBarTabID(self), open, nil)) return;
+    open();
+}
+
 - (void)open {
     NSURL *url = self.uri.length ? [NSURL URLWithString:self.uri] : nil;
     if (!SGOpenSpotifyURI(url)) SGLog(@"navbar: cannot open %@, dispatcher %@", self.uri, SGLinkDispatcher());
@@ -120,15 +136,15 @@ static UIView *iconView(NSDictionary *entry) {
 
 #pragma mark - composition
 
-// Spotify's items are told apart by the label under the icon: it survives the element views being
-// rebuilt, and it is the name the Navbar page lists them under.
+// Spotify's items are told apart by the label under the icon, looked up in Spotify's strings so that it is the same
+// tab in every language (Shared/Navigation/StockTabs.h): it survives the element views being rebuilt.
 static NSString *stockID(UIView *item) {
     __block NSString *text = nil;
     SGFirstView(item, ^BOOL(UIView *v) {
         if ([v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length) text = ((UILabel *)v).text;
         return text != nil;
     });
-    return text ?: NSStringFromClass(item.class);
+    return text ? SGStockTabOnBar(text) : NSStringFromClass(item.class);
 }
 
 static void measureItem(UIView *item) {
@@ -157,6 +173,9 @@ void SGComposeTabBar(UIView *tabBar) {
     UIStackView *stack = SGRowIn(tabBar);
     if (!stack) return;
     sg_navbarRoot = tabBar;
+    // Before the lists are read, and not at launch: Spotify's strings are read for it.
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ SGMigrateNavbarNames(); });
 
     NSMutableDictionary<NSString *, UIView *> *stockViews = [NSMutableDictionary dictionary];
     for (UIView *item in stack.arrangedSubviews) {
@@ -164,6 +183,7 @@ void SGComposeTabBar(UIView *tabBar) {
         NSString *ident = stockID(item);
         if (stockViews[ident]) continue;
         stockViews[ident] = item;
+        SGBarTabPlaced(ident, item);
         measureItem(item);
         if (!sg_stockOrder) sg_stockOrder = [NSMutableArray array];
         if (![sg_stockOrder containsObject:ident]) [sg_stockOrder addObject:ident];
@@ -232,6 +252,8 @@ void SGComposeTabBar(UIView *tabBar) {
     }
     NSUInteger apartCount = order.count ? trailing.count : 0;
     [order addObjectsFromArray:trailing];
+    [custom enumerateKeysAndObjectsUsingBlock:^(NSString *ident, SGTabItemView *item, BOOL *stop) { SGBarTabPlaced(ident, item); }];
+    if (SGStartPagePending) SGStartPageTabsPlaced();
     sg_row = stack;
     if (![order isEqualToArray:objc_getAssociatedObject(stack, &kOrderKey)] || apartCount != sg_apartCount) {
         sg_apartCount = apartCount;
@@ -246,7 +268,7 @@ void SGComposeTabBar(UIView *tabBar) {
 // up for the slot than the deepest of these views sits in one.
 static NSUInteger sg_slotDepth;
 static CGFloat slotCentreX(UIView *view);
-static void centreContents(UIView *item) {
+void SGCentreTab(UIView *item) {
     SGForEachView(item, ^(UIView *v) {
         if (![v isKindOfClass:%c(SPTEncoreIconView)] && ![v isKindOfClass:%c(SPTEncoreLabel)]) return;
         NSUInteger depth = 1;
@@ -259,6 +281,8 @@ static void centreContents(UIView *item) {
 
 // Equal slots across the bar, in the order composed above, the split tabs' after a gap. The frames go on
 // after the stack's own pass, so Spotify's own widths never decide whether a fifth item fits.
+// The stack fills the bar, so its slots start at its own zero. Never convert from the bar here: when the iPad's
+// player opens beside the page, this pass runs with the new widths and the old positions, and none follows.
 static void placeRow(UIStackView *stack) {
     NSArray<UIView *> *order = objc_getAssociatedObject(stack, &kOrderKey);
     UIView *bar = sg_navbarRoot;
@@ -268,12 +292,10 @@ static void placeRow(UIStackView *stack) {
     CGFloat height = stack.bounds.size.height;
     NSUInteger firstApart = order.count - sg_apartCount;
     [order enumerateObjectsUsingBlock:^(UIView *item, NSUInteger i, BOOL *stop) {
-        CGFloat left = i * width + (i >= firstApart ? gap : 0);
-        CGFloat x = [bar convertPoint:CGPointMake(left, 0) toView:stack].x;
-        CGRect frame = CGRectMake(x, 0, width, height);
+        CGRect frame = CGRectMake(i * width + (i >= firstApart ? gap : 0), 0, width, height);
         if (!CGAffineTransformIsIdentity(item.transform)) item.transform = CGAffineTransformIdentity;
         if (!CGRectEqualToRect(item.frame, frame)) item.frame = frame;
-        centreContents(item);
+        SGCentreTab(item);
     }];
 }
 
@@ -407,7 +429,7 @@ void SGLogTabBarRow(UIView *tabBar) {
 
 %ctor {
     if (!SGNativeUI()) return;
-    %init;
+    %init(_TtC28NavigationUI_TabBarItemsImpl29TabBarItemsNavigationListImpl = SGFindClass(@"_TtC28NavigationUI_TabBarItemsImpl29TabBarItemsNavigationListImpl"));   // not in 9.2
     SGRequireClasses(@[
         @"SPTEncoreIcon",
         @"SPTEncoreIconView",

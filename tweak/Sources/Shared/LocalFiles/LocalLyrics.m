@@ -4,6 +4,7 @@
 // serial queue of its own and swapped whole under a lock, so a lookup never waits for it.
 #import <os/lock.h>
 #import "Core/SGCore.h"
+#import "Core/SGFileName.h"
 #import "Shared/Lyrics/Lyrics.h"
 #import "Headers/SPTPlayer.h"
 #import "LocalFiles.h"
@@ -119,7 +120,7 @@ static NSString *linkKey(NSString *track) {
 static NSString *linkedName(NSString *track) {
     NSString *key = linkKey(track);
     id name = key ? allLinks()[key] : nil;
-    return [name isKindOfClass:NSString.class] ? name : nil;
+    return SGIsFileName(name) ? name : nil;
 }
 
 // A local file's key is its bare URI, so this is linkedName for local files only.
@@ -163,11 +164,14 @@ static void setPageLines(SGLRCSheet *sheet) {
 // [01:02], [01:02.3], [01:02.34], [01:02.345], [101:02:34]: minutes of one to three digits, and a ":"
 // before the fraction as some editors write it. A line sung more than once carries a stamp per time.
 static SGLRCSheet *sheetFrom(NSString *lrc) {
-    static NSRegularExpression *stamp, *tag;
+    static NSRegularExpression *stamp, *tag, *wordStamp;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         stamp = [NSRegularExpression regularExpressionWithPattern:@"\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]" options:0 error:nil];
         tag = [NSRegularExpression regularExpressionWithPattern:@"^\\[(ti|ar|offset)\\s*:([^\\]]*)\\]" options:NSRegularExpressionCaseInsensitive error:nil];
+        // Enhanced LRC's <mm:ss.xx> before each word, which would otherwise show as words. One after a space takes
+        // the space after it too, so no double space is left.
+        wordStamp = [NSRegularExpression regularExpressionWithPattern:@"(?<=^|\\s)<\\d{1,3}:\\d{1,2}(?:[.:]\\d{1,3})?>\\s*|<\\d{1,3}:\\d{1,2}(?:[.:]\\d{1,3})?>" options:0 error:nil];
     });
     SGLRCSheet *sheet = [SGLRCSheet new];
     NSString *title = nil, *artist = nil;
@@ -190,7 +194,8 @@ static SGLRCSheet *sheetFrom(NSString *lrc) {
             if (row.length && ![row hasPrefix:@"["]) [plain addObject:row];
             continue;
         }
-        NSString *text = trimmed([stamp stringByReplacingMatchesInString:row options:0 range:NSMakeRange(0, row.length) withTemplate:@""]);
+        NSString *sung = [stamp stringByReplacingMatchesInString:row options:0 range:NSMakeRange(0, row.length) withTemplate:@""];
+        NSString *text = trimmed([wordStamp stringByReplacingMatchesInString:sung options:0 range:NSMakeRange(0, sung.length) withTemplate:@""]);
         if (!text.length) continue;
         for (NSTextCheckingResult *match in found) {
             NSInteger minutes = [row substringWithRange:[match rangeAtIndex:1]].integerValue;
@@ -497,7 +502,7 @@ static SGLyricsIndex *currentIndex(NSString *track, NSArray<NSString *> *names) 
     }
     os_unfair_lock_unlock(&sg_indexLock);
     if (start) rebuildIndex(nil);
-    if (!index && track) SGLog(@"lrc: %@ asked before the folder was indexed", track);
+    if (!index && track) SGLog(@"lrc: a track asked before the folder was indexed");
     return index;
 }
 
@@ -560,6 +565,7 @@ static SGLyricsResult *resultOf(SGLRCSheet *sheet, NSString *title, NSString *ar
     result.title = sheet.titles.firstObject ?: title;
     result.artist = sheet.artists.firstObject ?: artist;
     result.linked = linked;
+    result.own = YES;
     return result;
 }
 
@@ -646,8 +652,11 @@ static NSString *freeName(NSString *given) {
 
 NSString *SGImportLRC(NSURL *url, NSString *uri, NSError **error) {
     BOOL scoped = [url startAccessingSecurityScopedResource];
-    NSError *readError = nil;
-    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&readError];
+    // Any file can be picked, a film too: its size is asked before it is read.
+    NSNumber *size = nil;
+    [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+    BOOL large = size.unsignedLongLongValue > kMostBytes;
+    NSData *data = large ? nil : [NSData dataWithContentsOfURL:url options:0 error:nil];
     if (scoped) [url stopAccessingSecurityScopedResource];
     static NSRegularExpression *root;
     static dispatch_once_t once;
@@ -658,18 +667,18 @@ NSString *SGImportLRC(NSURL *url, NSString *uri, NSError **error) {
     BOOL ttml = isTTML(url.lastPathComponent);
     NSString *reason = nil, *text = nil;
     SGLRCSheet *parsed = nil;   // a TTML's, read here once and kept for the index build
-    if (!data) reason = readError.localizedDescription ?: @"The file could not be read.";
-    else if (!data.length) reason = @"The file is empty.";
-    else if (data.length > kMostBytes) reason = @"The file is over 1 MB, too large for lyrics.";
+    if (large) reason = @"The file is over 1 MB, too large for lyrics. Pick a smaller one.";
+    else if (!data) reason = @"The file could not be read. Download it to this iPhone, then pick it again.";
+    else if (!data.length) reason = @"The file is empty. Pick another one.";
     else {
         text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
             ?: [[NSString alloc] initWithData:data encoding:NSUTF16StringEncoding];
-        if (!text) reason = @"The file is not UTF-8 or UTF-16 text.";
-        else if (ttml && ![root firstMatchInString:text options:0 range:NSMakeRange(0, text.length)]) reason = @"The file has no <tt> element, so it is not TTML.";
+        if (!text) reason = @"The file is not UTF-8 or UTF-16 text. Save it as UTF-8, then pick it again.";
+        else if (ttml && ![root firstMatchInString:text options:0 range:NSMakeRange(0, text.length)]) reason = @"The file has no <tt> element, so it is not TTML. Pick another one.";
         else if (ttml) {
             parsed = sheetFromTTML(text);
-            if (!parsed.lines.count) reason = @"The file has no timed lines.";
-        } else if (![text containsString:@"]"]) reason = @"The file has no LRC tags or timestamps.";
+            if (!parsed.lines.count) reason = @"The file has no timed lines. Pick another one.";
+        } else if (![text containsString:@"]"]) reason = @"The file has no LRC tags or timestamps. Pick another one.";
     }
     if (reason) {
         if (error) *error = refusal(reason);
@@ -681,8 +690,8 @@ NSString *SGImportLRC(NSURL *url, NSString *uri, NSError **error) {
     NSError *writeError = nil;
     [NSFileManager.defaultManager createDirectoryAtPath:directory() withIntermediateDirectories:YES attributes:nil error:&writeError];
     if (![text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&writeError]) {
-        SGLog(@"lrc: %@ not written: %@", name, writeError);
-        if (error) *error = writeError;
+        SGLog(@"lrc: an imported file not written: %@ %ld", writeError.domain, (long)writeError.code);
+        if (error) *error = refusal(@"The file could not be saved. Free some space on this device and try again.");
         return nil;
     }
     // The file holds the text read, as UTF-8, so its sheet is the one sheetNamed would read back, unless the
@@ -699,19 +708,19 @@ NSString *SGImportLRC(NSURL *url, NSString *uri, NSError **error) {
         storeLinks(links);
     }
     if (first || key) moveToTop();
-    SGLog(@"lrc: imported %@%@", name, key ? [@" for " stringByAppendingString:key] : @"");
+    SGLog(@"lrc: imported a .%@ file%@", name.pathExtension, key ? @" for a song" : @"");
     // A file linked to the song now stands over a source picked for it before.
     NSString *spotify = spotifyID(key);
-    if (spotify) SGLyricsDropChoice(spotify, SGLyricsChosenSource(spotify));
+    if (spotify) SGLyricsForgetChoice(spotify);
     changed(key ? @[key] : @[]);
     return name;
 }
 
 BOOL SGDeleteImportedLRC(NSString *name) {
-    if (!name.length || name.pathComponents.count != 1) return NO;
+    if (!SGIsFileName(name)) return NO;
     NSError *error = nil;
     if (![NSFileManager.defaultManager removeItemAtPath:[directory() stringByAppendingPathComponent:name] error:&error]) {
-        SGLog(@"lrc: %@ not deleted: %@", name, error);
+        SGLog(@"lrc: an imported file not deleted: %@ %ld", error.domain, (long)error.code);
         return NO;
     }
     NSMutableDictionary *links = [allLinks() mutableCopy];

@@ -267,7 +267,7 @@ static void checkGate(void) {
     sent = SGConnectSendmsg(bound, &message, 0);
     CHECK(sent == -1, "sendmsg: no destination stays refused");
     close(bound); close(bound6); close(unbound); close(connected); close(stream);
-    usleep(1300000); // the rounds started above end
+    usleep(3100000); // the rounds started above end, and the relay takes the same question again (kRepeatGap)
 }
 
 #pragma mark - the relay over loopback
@@ -307,6 +307,11 @@ static void checkRelay(int family) {
 
     got = recvfrom(receiver, buffer, sizeof buffer, 0, NULL, NULL);
     snprintf(what, sizeof what, "%s: and only once", label);
+    CHECK(got < 0, what);
+    // A second has passed and the round is over. The same question again so soon starts no other (kRepeatGap).
+    SGConnectSendto(spotify, q.bytes, q.length, 0, to, to->sa_len);
+    got = recvfrom(receiver, buffer, sizeof buffer, 0, NULL, NULL);
+    snprintf(what, sizeof what, "%s: asked again within 3 s, the receiver is left alone", label);
     CHECK(got < 0, what);
 
     struct sockaddr_storage from;
@@ -354,6 +359,34 @@ static void checkRelay(int family) {
     usleep(1300000);
 }
 
+// In the background the same question is relayed once a minute; back in front, at once. With no receiver known, none is.
+static void checkRests(void) {
+    in_port_t port;
+    int spotify = boundSocket(AF_INET, 1, NULL), receiver = boundSocket(AF_INET, 1, &port);
+    struct sockaddr_in at = loopbackV4(port);
+    struct sockaddr_in group = {.sin_len = sizeof group, .sin_family = AF_INET, .sin_port = htons(5353), .sin_addr.s_addr = inet_addr("224.0.0.251")};
+    uint8_t buffer[SGMDNSMaxLength];
+    Packet q = query();
+    sg_fakeErrno = EHOSTUNREACH;
+    usleep(3100000); // kRepeatGap since the last test's question
+    // Known the moment after: a question asked of nobody does not hold the next one back.
+    ssize_t sent = SGConnectSendto(spotify, q.bytes, q.length, 0, (struct sockaddr *)&group, sizeof group);
+    SGConnectSetReceiver(@"Kitchen", @[[NSData dataWithBytes:&at length:sizeof at]]);
+    CHECK(sent == (ssize_t)q.length && recvfrom(receiver, buffer, sizeof buffer, 0, NULL, NULL) < 0, "rests: with no receiver known, reported sent and nobody asked");
+    SGConnectSendto(spotify, q.bytes, q.length, 0, (struct sockaddr *)&group, sizeof group);
+    CHECK(recvfrom(receiver, buffer, sizeof buffer, 0, NULL, NULL) == (ssize_t)q.length, "rests: the first one known is asked at once");
+    SGConnectSetBehind(YES);
+    usleep(3100000);
+    SGConnectSendto(spotify, q.bytes, q.length, 0, (struct sockaddr *)&group, sizeof group);
+    CHECK(recvfrom(receiver, buffer, sizeof buffer, 0, NULL, NULL) < 0, "rests: in the background not again after 3 s");
+    SGConnectSetBehind(NO);
+    SGConnectSendto(spotify, q.bytes, q.length, 0, (struct sockaddr *)&group, sizeof group);
+    CHECK(recvfrom(receiver, buffer, sizeof buffer, 0, NULL, NULL) == (ssize_t)q.length, "rests: in front again, at once");
+    SGConnectSetReceiver(@"Kitchen", nil);
+    close(spotify); close(receiver);
+    usleep(1300000);
+}
+
 int main(void) {
     @autoreleasepool {
         checkQueries();
@@ -362,6 +395,7 @@ int main(void) {
         checkGate();
         checkRelay(AF_INET);
         checkRelay(AF_INET6);
+        checkRests();
     }
     printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;

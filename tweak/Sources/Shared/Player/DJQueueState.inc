@@ -1,5 +1,9 @@
 // Internal implementation of DJ Queue, compiled through DJQueue.x.
 // Kept in one translation unit while the Spotify Logos hooks share session state.
+@interface SPTPlayerTrack (SGDJQueue)
++ (instancetype)trackWithURI:(NSURL *)uri andUID:(NSString *)uid;
+@end
+
 static BOOL sameTrack(SPTPlayerTrack *a, SPTPlayerTrack *b) {
     return [a.URI isEqual:b.URI] && [a.provider isEqualToString:b.provider];
 }
@@ -171,7 +175,7 @@ static void askName(NSString *uri) {
         NSString *title = [json[@"title"] isKindOfClass:NSString.class] ? json[@"title"] : nil;
         NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
         SGLog(@"queue: name of %@: %@", uri, title ?: [NSString stringWithFormat:@"none (http %ld, %lu bytes, %@)", (long)status,
-              (unsigned long)data.length, error.localizedDescription ?: @"no error"]);
+              (unsigned long)data.length, SGErrorCode(error) ?: @"no error"]);
         if (!title.length) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [sNameAsked removeObject:uri];
@@ -244,16 +248,23 @@ static char kNewSegmentEditPending;
 static void drawNewSegmentButtonSoon(UIView *page);
 static void hideNextDJSet(UIView *page);
 
-static void loadCardAvatar(NSString *url) {
-    if (!url.length || [url isEqualToString:sCardAvatarURL]) return;
+static void loadCardAvatar(NSString *url, NSString *card) {
+    static NSString *failedFor;   // the card whose avatar did not load: the next one asks again
+    if (!url.length || [url isEqualToString:sCardAvatarURL] || [card isEqualToString:failedFor]) return;
+    failedFor = nil;
     sCardAvatarURL = url;
     NSURL *address = [NSURL URLWithString:url];
     if (!address) return;
     [[[NSURLSession sharedSession] dataTaskWithURL:address completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
-        SGLog(@"queue: card avatar %@: %@", url, image ? @"loaded" : (error.localizedDescription ?: @"no image"));
-        if (!image) return;
+        SGLog(@"queue: card avatar %@: %@", url, image ? @"loaded" : (SGErrorCode(error) ?: @"no image"));
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (![url isEqualToString:sCardAvatarURL]) return;   // another card's by now
+            if (!image) {
+                sCardAvatarURL = nil;
+                failedFor = card;
+                return;
+            }
             sCardAvatar = image;
             for (UITableViewCell *cell in sQueueCells.allObjects) [cell setNeedsLayout];
         });
@@ -388,14 +399,14 @@ static NSArray<SPTPlayerTrack *> *djFuture(NSArray<SPTPlayerTrack *> *future) {
             if (!sLoggedCards) sLoggedCards = [NSMutableSet set];
             if (![sLoggedCards containsObject:track.UID]) {
                 [sLoggedCards addObject:track.UID];
-                SGLog(@"queue: card %@ [%@] metadata: %@", SGURIString(track.URI), track.UID, describeMeta(track.metadata));
-                SGLog(@"queue: its track %@ [%@] metadata: %@", SGURIString(future[i + 1].URI), future[i + 1].UID, describeMeta(future[i + 1].metadata));
+                SGLog(@"queue: card %@ [%@] metadata: %@", SGURIString(track.URI), track.UID, SGLogName(SGURIString(track.URI), describeMeta(track.metadata)));
+                SGLog(@"queue: its track %@ [%@] metadata: %@", SGURIString(future[i + 1].URI), future[i + 1].UID, SGLogName(SGURIString(future[i + 1].URI), describeMeta(future[i + 1].metadata)));
             }
             if (!sCardTracks) sCardTracks = [NSMutableDictionary dictionary];
             sCardTracks[track.UID] = track;
             card = track;
             sCardTitle = track.metadata[@"title"];
-            loadCardAvatar(track.metadata[@"image_url"]);
+            loadCardAvatar(track.metadata[@"image_url"], track.UID);
             track = cardRow(track);
         } else if (!track.metadata[@"segment"] && ((card && [card.UID isEqualToString:track.UID]) || [sCarded containsObject:track.UID])) {
             // The card's track: with the card before it, and after the card has gone, the same row.
@@ -429,7 +440,7 @@ static void hideTrack(SPTPlayerTrack *track, NSString *why) {
     if (!track.UID.length) return;
     if (!sHidden) sHidden = [NSMutableSet set];
     [sHidden addObject:baseUID(track.UID)];
-    SGLog(@"queue: %@ is hidden from the DJ's rows (%@) [%@]", track.trackTitle, why, track.UID);
+    SGLog(@"queue: %@ is hidden from the DJ's rows (%@) [%@]", SGTrackLogName(track), why, track.UID);
 }
 
 #pragma mark - the order the user gave the DJ's rows
@@ -533,6 +544,29 @@ static const NSTimeInterval kSessionRestoreWindow = 6 * 60 * 60;
 static id sPlayedContext;
 static NSString *sSavedLine;
 
+// The songs of sMoved that the core does not have, in the user's order: not one removed since, nor one whose turn came.
+static NSArray<SPTPlayerTrack *> *movedToCome(void) {
+    NSMutableOrderedSet<NSString *> *uids = [NSMutableOrderedSet orderedSetWithArray:sOrder ?: @[]];
+    [uids addObjectsFromArray:sMoved.allKeys ?: @[]];
+    NSMutableArray<SPTPlayerTrack *> *songs = [NSMutableArray array];
+    for (NSString *uid in uids) {
+        NSDictionary *entry = sMoved[uid];
+        if (entry && !entry[@"put"] && !isHidden(entry[@"row"])) [songs addObject:entry[@"src"]];
+    }
+    return songs;
+}
+
+static BOOL queueByHand(NSArray<SPTPlayerTrack *> *songs);
+
+// The songs moved before this launch, until they are in the core's queue again.
+static NSArray<NSString *> *sMovedBefore;
+
+static NSArray<NSString *> *movedURIs(void) {
+    NSMutableArray<NSString *> *uris = [NSMutableArray arrayWithArray:sMovedBefore ?: @[]];
+    for (SPTPlayerTrack *song in movedToCome()) if (SGURIString(song.URI)) [uris addObject:SGURIString(song.URI)];
+    return uris;
+}
+
 static void clearSavedSession(void) {
     sSavedLine = nil;
     SGPrefsWriteUnmemoized(^{ [NSUserDefaults.standardUserDefaults removeObjectForKey:SGKeyDJQueueSession]; });
@@ -575,6 +609,7 @@ static void saveSession(void) {
         @"played": lastOf(played),
         @"voiced": lastOf(sVoiced ?: [NSSet set]),
         @"copies": sCopyOf ?: @{},
+        @"moved": movedURIs(),
         @"aheadUID": sAheadQueued ? queuedCopyOf(sAheadQueued, state, NULL).UID ?: @"" : @"",
     };
     NSMutableDictionary *signature = [session mutableCopy];
@@ -585,12 +620,40 @@ static void saveSession(void) {
     SGPrefsWriteUnmemoized(^{ [NSUserDefaults.standardUserDefaults setObject:session forKey:SGKeyDJQueueSession]; });
 }
 
+// Once per launch, whatever plays: the songs the user had queued by hand and moved among the DJ's go back in the core's queue,
+// which was saved without them.
+static void queueMovedBefore(void) {
+    static BOOL done;
+    if (done) return;
+    done = YES;
+    id saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:SGKeyDJQueueSession][@"moved"];
+    sMovedBefore = lastOf([saved isKindOfClass:NSArray.class] ? saved : @[]);
+    Class trackClass = NSClassFromString(@"SPTPlayerTrack");
+    if (!sMovedBefore.count || ![trackClass respondsToSelector:@selector(trackWithURI:andUID:)]) return;
+    // Once the core has settled after the launch.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSMutableArray<SPTPlayerTrack *> *songs = [NSMutableArray array];
+        for (NSString *uri in sMovedBefore) {
+            SPTPlayerTrack *song = [trackClass trackWithURI:[NSURL URLWithString:uri] andUID:nil];
+            if (song) [songs addObject:song];
+        }
+        if (!queueByHand(songs)) return;
+        sMovedBefore = nil;
+        NSMutableDictionary *session = [[NSUserDefaults.standardUserDefaults dictionaryForKey:SGKeyDJQueueSession] mutableCopy];
+        if (!session) return;
+        session[@"moved"] = movedURIs();
+        sSavedLine = nil;
+        SGPrefsWriteUnmemoized(^{ [NSUserDefaults.standardUserDefaults setObject:session forKey:SGKeyDJQueueSession]; });
+    });
+}
+
 // Once per launch, restore only when the first usable DJ playback item is the
 // same as the item saved at shutdown. Identical playlist URIs are NOT session IDs.
 static void restoreSession(SPTPlayerState *state) {
     static BOOL done;
     if (done || !isDJSession(state) || !state.track.UID.length) return;
     done = YES;
+    queueMovedBefore();
     NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:SGKeyDJQueueSession];
     if (!saved) return;
     NSString *context = SGURIString(state.contextURI);
@@ -628,8 +691,12 @@ static void restoreSession(SPTPlayerState *state) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ refreshReaders(); });
 }
 
+// Before sHidden is cleared: it says which of the moved songs the user has removed.
 static void forgetOrder(void) {
+    NSArray<SPTPlayerTrack *> *moved = movedToCome();
     [sMoved removeAllObjects];
+    // Not inside the core's own report, which this can be called from.
+    if (moved.count) dispatch_async(dispatch_get_main_queue(), ^{ queueByHand(moved); });
     sOrdered = NO;
     [sOrder removeAllObjects];
     [sKept removeAllObjects];
@@ -685,23 +752,28 @@ static NSInteger topPairEnd(NSArray<SPTPlayerTrack *> *list) {
     return -1;
 }
 
+static BOOL sOwnQueueCommand;
+
 // A hand-queued row of the core's dragged into the DJ's rows: its row of the DJ's order (nil when the drag is not that:
 // it stays among the hand-queued, or goes above the "Up next" card). The core's queue is given without it.
 static void takeOutOfCoreQueue(SPTPlayerTrack *src) {
     id queue = sLastQueue, player = queuePlayer();
-    if (!queue || !player) { SGLog(@"queue: moved %@: no queue or player to take it out of the core's queue", src.trackTitle); return; }
+    if (!queue || !player) { SGLog(@"queue: moved %@: no queue or player to take it out of the core's queue", SGTrackLogName(src)); return; }
     NSMutableArray<SPTPlayerTrack *> *left = [NSMutableArray array];
     for (SPTPlayerTrack *t in [queue valueForKey:@"nextTracks"]) {
-        if (!isCoreQueued(t) || ([t.UID isEqualToString:src.UID] && [t.URI isEqual:src.URI])) continue;
+        // The whole list back: the core ignores a setQueue of only the queued tracks.
+        if (isCoreQueued(t) && [t.UID isEqualToString:src.UID] && [t.URI isEqual:src.URI]) continue;
         [left addObject:t];
     }
     id copy = [queue copy];
     [copy setValue:left forKey:@"nextTracks"];
-    SGLog(@"queue: moved %@ [%@]: the core's queue is set to its %lu hand-queued tracks without it", src.trackTitle, src.UID, (unsigned long)left.count);
+    SGLog(@"queue: moved %@ [%@]: the core's queue is set to its %lu tracks without it", SGTrackLogName(src), src.UID, (unsigned long)left.count);
     SEL setQueue = NSSelectorFromString(@"setQueue:options:loggingParams:");
-    if (![player respondsToSelector:setQueue]) { SGLog(@"queue: moved %@: the player has no setQueue", src.trackTitle); return; }
+    if (![player respondsToSelector:setQueue]) { SGLog(@"queue: moved %@: the player has no setQueue", SGTrackLogName(src)); return; }
+    sOwnQueueCommand = YES;   // not the page's list of rows
     id result = ((id (*)(id, SEL, id, id, id))objc_msgSend)(player, setQueue, copy, nil, nil);
-    SGLog(@"queue: moved %@: setQueue answered %@", src.trackTitle, result);
+    sOwnQueueCommand = NO;
+    SGLog(@"queue: moved %@: setQueue answered %@", SGTrackLogName(src), result);
 }
 
 static SPTPlayerTrack *movedRowFor(NSArray<SPTPlayerTrack *> *list, NSInteger from, NSInteger to) {
@@ -713,7 +785,7 @@ static SPTPlayerTrack *movedRowFor(NSArray<SPTPlayerTrack *> *list, NSInteger fr
     if (to < queued) return nil;
     NSInteger pairEnd = topPairEnd(list);
     if (pairEnd >= 0 && to < pairEnd) {
-        SGLog(@"queue: moved %@: not taken above the Up next card", src.trackTitle);
+        SGLog(@"queue: moved %@: not taken above the Up next card", SGTrackLogName(src));
         return nil;
     }
     NSString *uid = [@"m" stringByAppendingString:src.UID ?: @""];
@@ -721,10 +793,10 @@ static SPTPlayerTrack *movedRowFor(NSArray<SPTPlayerTrack *> *list, NSInteger fr
     NSString *instance = sInjected.firstObject.metadata[@"page_instance_id"];
     if (instance) metadata[@"page_instance_id"] = instance;
     SPTPlayerTrack *row = copyOf(src, metadata, uid);
-    @try { [row setValue:@"context" forKey:@"provider"]; } @catch (NSException *e) { SGLog(@"queue: moved %@: no provider to set: %@", src.trackTitle, e.reason); }
+    @try { [row setValue:@"context" forKey:@"provider"]; } @catch (NSException *e) { SGLog(@"queue: moved %@: no provider to set: %@", SGTrackLogName(src), e.reason); }
     if (!sMoved) sMoved = [NSMutableDictionary dictionary];
     sMoved[uid] = @{@"row": row, @"src": src};
-    SGLog(@"queue: moved %@ [%@] from the hand-queued into the DJ's rows as %@, at %ld", src.trackTitle, src.UID, uid, (long)to);
+    SGLog(@"queue: moved %@ [%@] from the hand-queued into the DJ's rows as %@, at %ld", SGTrackLogName(src), src.UID, uid, (long)to);
     takeOutOfCoreQueue(src);
     return row;
 }
@@ -747,7 +819,7 @@ static BOOL arrangeByDrag(NSArray<SPTPlayerTrack *> *list, NSInteger from, NSInt
     // Above the "Up next" card (or between it and its track) goes nothing from below them, and the card is not moved.
     NSInteger pairEnd = topPairEnd(list);
     if (pairEnd >= 0 && (isCardRow(moved) || (from > pairEnd && to <= pairEnd))) {
-        SGLog(@"queue: the drag of %@ above the Up next card is not taken", moved.trackTitle);
+        SGLog(@"queue: the drag of %@ above the Up next card is not taken", SGTrackLogName(moved));
         return NO;
     }
     NSMutableArray<SPTPlayerTrack *> *after = [list mutableCopy];
@@ -771,7 +843,7 @@ static BOOL arrangeByDrag(NSArray<SPTPlayerTrack *> *list, NSInteger from, NSInt
     sOrder = order;
     sOrdered = YES;
     sOrderVersion++;
-    SGLog(@"queue: the DJ's rows are arranged by the drag, %@ [%@] from %ld to %ld, now %lu groups", moved.trackTitle, moved.UID,
+    SGLog(@"queue: the DJ's rows are arranged by the drag, %@ [%@] from %ld to %ld, now %lu groups", SGTrackLogName(moved), moved.UID,
           (long)from, (long)to, (unsigned long)order.count);
     return YES;
 }
@@ -803,19 +875,37 @@ static id queueWrapper(void) {
     return made ? CFBridgingRelease(made) : nil;
 }
 
+// Puts the user's own songs in the core's queue, as songs queued by hand.
+static BOOL queueByHand(NSArray<SPTPlayerTrack *> *songs) {
+    id wrapper = queueWrapper();
+    SEL queueTrack = NSSelectorFromString(@"queueTrack:");
+    if ((!sWrapper && !queuePlayer()) || ![wrapper respondsToSelector:queueTrack]) {
+        SGLog(@"queue: no queue wrapper to give %lu moved songs back with", (unsigned long)songs.count);
+        return NO;
+    }
+    sOwnQueueCommand = YES;
+    for (SPTPlayerTrack *song in songs) ((id (*)(id, SEL, id))objc_msgSend)(wrapper, queueTrack, song);
+    sOwnQueueCommand = NO;
+    SGLog(@"queue: %lu songs moved among the DJ's are queued by hand again", (unsigned long)songs.count);
+    return YES;
+}
+
 // A moved track's turn: the core does not have it, so it is put first in the core's queue and the player goes next.
 static BOOL queueMovedNext(SPTPlayerTrack *target) {
-    if (!movedBySource(target)) return NO;
+    NSDictionary *entry = movedBySource(target);
+    if (!entry) return NO;
     id wrapper = queueWrapper();
     SEL playNext = @selector(queueTrackPlayNext:);
     if (![wrapper respondsToSelector:playNext]) {
-        SGLog(@"queue: moved %@: no queue wrapper to put it first with, it plays when the core comes to it", target.trackTitle);
+        SGLog(@"queue: moved %@: no queue wrapper to put it first with, it plays when the core comes to it", SGTrackLogName(target));
         return NO;
     }
+    SPTPlayerTrack *row = entry[@"row"];
+    sMoved[baseUID(row.UID)] = @{@"row": row, @"src": entry[@"src"], @"put": @YES};   // the core has it from now on
     sPlayingMoved = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ sPlayingMoved = NO; });
     id result = ((id (*)(id, SEL, id))objc_msgSend)(wrapper, playNext, target);
-    SGLog(@"queue: moved %@ [%@] is put first in the core's queue, it answered %@", target.trackTitle, target.UID, result);
+    SGLog(@"queue: moved %@ [%@] is put first in the core's queue, it answered %@", SGTrackLogName(target), target.UID, result);
     return YES;
 }
 

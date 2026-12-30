@@ -8,7 +8,10 @@
 // from, and what the list is inset by, so the collapse and the scroll position follow (read from the 9.2.4
 // binary, 2026-12-13).
 #import "Core/SGCore.h"
+#import "Core/SGFolderLimit.h"
+#import "Settings/SGPageStyle.h"
 #import "Redesigned/Kit/SGRKit.h"
+#import "Settings/SGModPage.h"
 #import "Playlist.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -16,7 +19,7 @@
 
 // How much further down a playlist's title sits than Liked Songs' on a 402pt screen (screenshots,
 // 2026-12-13: 344pt and 129pt). The cover's square grows with the screen's width, and this with it.
-static const CGFloat kCoverRoom = 215, kCoverRoomWidth = 402, kMaxCoverRoom = 260;
+static const CGFloat kCoverRoom = 215, kCoverRoomWidth = 402;
 
 // The artist page's title sits this much higher in its header than Liked Songs' does (block at 115 against 123), and
 // the count under the name, which Spotify's own header has no line for, takes 18 more.
@@ -48,7 +51,7 @@ static NSString *const kArtworkURL = @"https://misc.scdn.co/liked-songs/liked-so
 
 static UIImage *sArtwork;
 static NSDate *sAsked;
-// The headers on screen without their picture, each laid out again when one arrives.
+// The headers without their picture, or with one whose color is still to be read, each laid out again when one arrives or its colors change.
 static NSHashTable<UIView *> *sWaiting;
 
 static void waitForPicture(UIView *layout) {
@@ -56,7 +59,7 @@ static void waitForPicture(UIView *layout) {
     [sWaiting addObject:layout];
 }
 
-static void pictureArrived(void) {
+void SGRLikedSongsCoverChanged(void) {
     NSArray<UIView *> *waiting = sWaiting.allObjects;
     sWaiting = nil;
     for (UIView *layout in waiting) [layout setNeedsLayout];
@@ -70,53 +73,106 @@ static NSString *cachePath(NSString *name) {
 static void download(NSURL *url, void (^done)(UIImage *image, NSData *data)) {
     [[NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         UIImage *image = data.length && data.length < 8 * 1024 * 1024 ? [UIImage imageWithData:data] : nil;
-        if (!image) SGLog(@"redesign playlist: no picture from %@, %@", url.host, error.localizedDescription ?: @"not a picture");
+        if (!image) SGLog(@"redesign playlist: no picture from %@, %@", url.host, SGErrorCode(error) ?: @"not a picture");
         dispatch_async(dispatch_get_main_queue(), ^{ done(image, data); });
     }] resume];
 }
 
-static void store(NSData *data, NSString *path) {
+static void store(NSData *data, NSString *path, dispatch_block_t then) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:NULL];
         [data writeToFile:path atomically:YES];
+        if (then) then();
     });
 }
 
-// What Liked Songs shows until the picture is in, and for as long as there is no network: the same thing drawn here. The
-// picture is one diagonal gradient with a white heart 201 of its 640px wide in the middle (its pixels, 2026-12-22).
-static UIImage *drawnLikedArtwork(void) {
-    static UIImage *art;
+// The colors of the cover drawn here, top left to bottom right, by the value of SGRKeyLikedColors: Spotify's own two
+// (its picture is one diagonal gradient, its pixels, 2026-12-22), then ours, each dark enough for the white heart to
+// stand at 3:1 or more over all of it. The accent's follows them.
+static const uint32_t kGradients[][2] = {
+    {0x4100F5, 0xC3F0D9},   // Spotify
+    {0xE0482E, 0x6D1B7B},   // Sunset
+    {0x0A84C6, 0x0B2A6F},   // Ocean
+    {0x2E8B57, 0x0B3D2E},   // Forest
+    {0xD6336C, 0x4A1259},   // Berry
+    {0x6E7480, 0x1C1E24},   // Graphite
+};
+static const NSInteger kGradientCount = sizeof(kGradients) / sizeof(kGradients[0]);   // and the accent's index
+
+// `rgb` darkened until its luminance is at most `most`: white on any accent, a white one included.
+static UIColor *dimmed(NSInteger rgb, CGFloat most) {
+    for (double keep = 1;; keep -= 0.02) {
+        NSInteger r = lround(((rgb >> 16) & 0xFF) * keep), g = lround(((rgb >> 8) & 0xFF) * keep), b = lround((rgb & 0xFF) * keep);
+        UIColor *color = SGColorRGB((r << 16) | (g << 8) | b);
+        if (SGLuminance(color) <= most) return color;
+    }
+}
+
+// The colors of `choice` over a square of `side`.
+static void drawGradient(CGContextRef context, NSInteger choice, CGFloat side) {
+    BOOL accent = choice == kGradientCount;
+    UIColor *from = accent ? dimmed(SGRAccentRGB(), 0.25) : SGColorRGB(kGradients[choice][0]);
+    UIColor *to = accent ? dimmed(SGRAccentRGB(), 0.04) : SGColorRGB(kGradients[choice][1]);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGGradientRef gradient = CGGradientCreateWithColors(space, (__bridge CFArrayRef)@[(id)from.CGColor, (id)to.CGColor], NULL);
+    CGContextDrawLinearGradient(context, gradient, CGPointZero, CGPointMake(side, side), 0);
+    CGGradientRelease(gradient);
+    CGColorSpaceRelease(space);
+}
+
+// Spotify's heart, 201 of its 640px picture wide; nil when it drew nothing, which is tried again a few times.
+static UIImage *heart(void) {
+    static UIImage *glyph;
     static NSUInteger tries;
-    if (art || tries >= 5) return art;
-    tries++;
-    art = SGRGlyphCover(@"heartActive", @"heart.fill", UIColor.whiteColor, 201.0 / 640, ^(CGContextRef context) {
-        NSArray *colors = @[(id)[UIColor colorWithRed:0x41 / 255.0 green:0 blue:0xF5 / 255.0 alpha:1].CGColor,
-                            (id)[UIColor colorWithRed:0xC3 / 255.0 green:0xF0 / 255.0 blue:0xD9 / 255.0 alpha:1].CGColor];
-        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-        CGGradientRef gradient = CGGradientCreateWithColors(space, (__bridge CFArrayRef)colors, NULL);
-        CGContextDrawLinearGradient(context, gradient, CGPointZero, CGPointMake(SGRGlyphCoverSide, SGRGlyphCoverSide), 0);
-        CGGradientRelease(gradient);
-        CGColorSpaceRelease(space);
-    });
-    return art;
+    if (!glyph && tries++ < 5) glyph = SGRCoverGlyph(@"heartActive", @"heart.fill", UIColor.whiteColor, 201.0 / 640);
+    return glyph;
 }
 
+// The same image for the same colors, as the header's hero and the field go by that.
+static UIImage *gradientCover(NSInteger choice) {
+    if (choice < 0 || choice > kGradientCount) choice = 0;   // a stored value of another version's
+    // Not an NSCache, which the system empties in the background: an open page would take the redrawn one for a new cover.
+    static UIImage *art;
+    static NSInteger drawn;
+    NSInteger key = choice == kGradientCount ? kGradientCount + SGRAccentRGB() : choice;
+    if (art && drawn == key) return art;
+    if (!heart()) return nil;
+    drawn = key;
+    return art = SGRGlyphCover(heart(), ^(CGContextRef context) { drawGradient(context, choice, SGRGlyphCoverSide); });
+}
+
+UIImage *SGRLikedSongsPicture(NSInteger index, CGFloat side) {
+    UIImage *glyph = heart();
+    CGFloat across = glyph.size.width * side / SGRGlyphCoverSide;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)] imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        drawGradient(context.CGContext, index, side);
+        [glyph drawInRect:CGRectMake((side - across) / 2, (side - across) / 2, across, across)];
+    }];
+}
+
+UIImage *SGRLikedSongsCover(void) {
+    return gradientCover(SGInt(SGRKeyLikedColors, 0));
+}
+
+// Until Spotify's picture is in, and for as long as there is no network, the same thing is drawn here.
 static UIImage *likedArtwork(UIView *layout) {
+    waitForPicture(layout);
+    NSInteger choice = SGInt(SGRKeyLikedColors, 0);
+    if (choice) return gradientCover(choice);
     if (sArtwork) return sArtwork;
     NSString *path = cachePath(@"SGR-liked-songs-640.png");
     // The file is read once, before the first download: it is written only after sArtwork is set.
     if (!sAsked) sArtwork = [UIImage imageWithContentsOfFile:path];
     if (sArtwork) return sArtwork;
-    waitForPicture(layout);
-    if (sAsked && -sAsked.timeIntervalSinceNow < 60) return drawnLikedArtwork();
+    if (sAsked && -sAsked.timeIntervalSinceNow < 60) return gradientCover(0);
     sAsked = [NSDate date];
     download([NSURL URLWithString:kArtworkURL], ^(UIImage *image, NSData *data) {
         if (!image) return;
         sArtwork = image;
-        store(data, path);
-        pictureArrived();
+        store(data, path, nil);
+        SGRLikedSongsCoverChanged();
     });
-    return drawnLikedArtwork();
+    return gradientCover(0);
 }
 
 #pragma mark - an artist's photo
@@ -125,9 +181,10 @@ static UIImage *likedArtwork(UIView *layout) {
 // address, only the artist's id in its link (spotify:user:<name>:collection:artist:<id>, on the page's host; simulator,
 // 9.2.10, 2026-12-22), and Spotify's public oEmbed answers an artist's link with the photo's address, with no login.
 static NSCache<NSString *, UIImage *> *sPhotos;
-static NSMutableSet<NSString *> *sPhotosAsked;                   // being downloaded
+static NSMutableSet<NSString *> *sPhotosAsked;                   // being read or downloaded
 static NSMutableDictionary<NSString *, NSDate *> *sPhotosFailed;
 static const NSTimeInterval kPhotoAge = 7 * 24 * 60 * 60;        // then the kept one is shown and a new one asked for
+static const unsigned long long kPhotoBytes = 20 * 1000 * 1000;  // of the files; one was 58 KB
 
 static NSString *artistIDOf(UIView *root) {
     static char kIDKey;
@@ -160,15 +217,14 @@ static NSURL *photoURL(NSData *json) {
 }
 
 static void askForPhoto(NSString *artist, NSString *path) {
-    [sPhotosAsked addObject:artist];
     void (^done)(UIImage *, NSData *) = ^(UIImage *image, NSData *data) {
         [sPhotosAsked removeObject:artist];
         sPhotosFailed[artist] = image ? nil : [NSDate date];
         if (image) {
             [sPhotos setObject:image forKey:artist];
-            store(data, path);
+            store(data, path, ^{ SGFolderTrim([NSURL fileURLWithPath:path.stringByDeletingLastPathComponent], kPhotoBytes, nil); });
         }
-        pictureArrived();
+        SGRLikedSongsCoverChanged();
     };
     NSURL *url = [NSURL URLWithString:[@"https://open.spotify.com/oembed?url=spotify:artist:" stringByAppendingString:artist]];
     [[NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *json, NSURLResponse *response, NSError *error) {
@@ -177,34 +233,47 @@ static void askForPhoto(NSString *artist, NSString *path) {
             download(photo, done);
             return;
         }
-        SGLog(@"redesign playlist: no photo for an artist, %@", error.localizedDescription ?: @"none in the answer");
+        SGLog(@"redesign playlist: no photo for an artist, %@", SGErrorCode(error) ?: @"none in the answer");
         dispatch_async(dispatch_get_main_queue(), ^{ done(nil, nil); });
     }] resume];
 }
 
+// The photo kept from another time, read and decoded off the main thread; one there is none of, or an old one, is asked for.
+static void readPhoto(NSString *artist) {
+    [sPhotosAsked addObject:artist];
+    NSString *path = cachePath([NSString stringWithFormat:@"SGR-artists/%@.jpg", artist]);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UIImage *photo = [[UIImage imageWithContentsOfFile:path] imageByPreparingForDisplay];
+        NSDate *written = photo ? [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL].fileModificationDate : nil;
+        if (photo) SGFileUsed([NSURL fileURLWithPath:path]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (photo) {
+                [sPhotos setObject:photo forKey:artist];
+                SGRLikedSongsCoverChanged();
+            }
+            if (photo && -written.timeIntervalSinceNow <= kPhotoAge) [sPhotosAsked removeObject:artist];
+            else askForPhoto(artist, path);
+        });
+    });
+}
+
 // nil while the photo is on its way. Without one to be had, Liked Songs' picture.
 UIImage *SGRPlaylistArtistPhoto(UIView *root, UIView *layout) {
+    waitForPicture(layout);
     NSString *artist = artistIDOf(root);
     if (!artist) return likedArtwork(layout);
     if (!sPhotos) {
         sPhotos = [NSCache new];
+        sPhotos.countLimit = 8;   // 1.6 MB each
         sPhotosAsked = [NSMutableSet set];
         sPhotosFailed = [NSMutableDictionary dictionary];
     }
     UIImage *photo = [sPhotos objectForKey:artist];
     if (photo) return photo;
     NSDate *failed = sPhotosFailed[artist];
-    BOOL asked = [sPhotosAsked containsObject:artist];
-    if (!asked && (!failed || -failed.timeIntervalSinceNow > 60)) {
-        NSString *path = cachePath([NSString stringWithFormat:@"SGR-artists/%@.jpg", artist]);
-        photo = [UIImage imageWithContentsOfFile:path];
-        if (photo) [sPhotos setObject:photo forKey:artist];
-        NSDate *written = photo ? [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL].fileModificationDate : nil;
-        if (!photo || -written.timeIntervalSinceNow > kPhotoAge) askForPhoto(artist, path);
-        if (photo) return photo;
-        asked = YES;
+    if (![sPhotosAsked containsObject:artist] && (!failed || -failed.timeIntervalSinceNow > 60)) {
+        readPhoto(artist);
     }
-    if (asked) waitForPicture(layout);
     return failed ? likedArtwork(layout) : nil;
 }
 
@@ -221,23 +290,31 @@ UIImage *SGRPlaylistDrawnCover(id model, UIView *layout) {
 // it, which it does before the page's model says "liked-songs". So the class alone says it is Liked Songs.
 // Local Files' is the same generic over LocalFiles_LocalFilesHeaderImpl.LocalFilesHeader (simulator, 2026-12-14),
 // with a method of its own, so each is hooked with its own original.
-static CGFloat (*sOrigLikedHeight)(id, SEL), (*sOrigLocalHeight)(id, SEL);
+static CGFloat (*sOrigLikedHeight)(id, SEL), (*sOrigLocalHeight)(id, SEL), (*sOrigEpisodesHeight)(id, SEL);
 // What Spotify made the header's content, and what is added to it.
 static CGFloat sBaseHeight, sRoom;
 
+// Your Episodes' is taken to be the same generic over CollectionEpisodes_PlaylistImpl.CEHeaderProviderConfig: that class is
+// in 9.2.10's binary, and its header has not been seen to be made with it.
 static const char *const kLikedImpl = "CollectionSongs_PlaylistImpl", *const kLocalImpl = "LocalFiles_LocalFilesHeaderImpl";
+static const char *const kEpisodesImpl = "CollectionEpisodes_PlaylistImpl";
 
 static BOOL isImpl(Class cls, const char *impl) {
     return strstr(class_getName(cls), impl) != NULL;
 }
 
-static CGFloat coverRoom(void) {
+// `disc` is whether the page takes the CD beside its square, which is then the smaller: every one but Your Episodes.
+static CGFloat coverRoom(BOOL disc) {
     CGSize screen = UIScreen.mainScreen.bounds.size;
-    return MIN(kMaxCoverRoom, kCoverRoom + MIN(screen.width, screen.height) - kCoverRoomWidth);
+    CGFloat width = MIN(screen.width, screen.height), room = kCoverRoom - SGRSpotifyCoverSide(kCoverRoomWidth);
+    if (SGRFullBleedCovers()) return room + SGRSpotifyCoverSide(width);
+    // 4pt less than the square's own place asks for: the title stands over the block by 12, not by the 16 Spotify has under its
+    // square, which put the square 16pt low and the title 4pt under it (Liked Songs, simulator, 2026-12-25).
+    return room + (disc ? SGRPlaylistSquareSide(width, nil) : SGRSquareCoverSide(width)) + SGRSquareCoverTop(width) - 68 - 4;
 }
 
-static CGFloat roomierHeight(CGFloat height) {
-    CGFloat room = coverRoom();
+static CGFloat roomierHeight(CGFloat height, BOOL disc) {
+    CGFloat room = coverRoom(disc);
     static BOOL logged;
     if (!logged) {
         logged = YES;
@@ -252,12 +329,22 @@ static CGFloat roomierHeight(CGFloat height) {
 // the user's own grew by the room too), so each asks whose controller it is.
 static CGFloat likedHeaderHeight(id self, SEL _cmd) {
     CGFloat height = sOrigLikedHeight(self, _cmd);
-    return isImpl(object_getClass(self), kLikedImpl) ? roomierHeight(height) : height;
+    return isImpl(object_getClass(self), kLikedImpl) ? roomierHeight(height, YES) : height;
 }
 
 static CGFloat localHeaderHeight(id self, SEL _cmd) {
     CGFloat height = sOrigLocalHeight(self, _cmd);
-    return isImpl(object_getClass(self), kLocalImpl) ? roomierHeight(height) : height;
+    return isImpl(object_getClass(self), kLocalImpl) ? roomierHeight(height, YES) : height;
+}
+
+static CGFloat episodesHeaderHeight(id self, SEL _cmd) {
+    CGFloat height = sOrigEpisodesHeight(self, _cmd);
+    return isImpl(object_getClass(self), kEpisodesImpl) ? roomierHeight(height, NO) : height;
+}
+
+// Only a header that is given the room, so the cover is never drawn over the title.
+BOOL SGRPlaylistIsYourEpisodes(id controller) {
+    return sOrigEpisodesHeight && controller && isImpl(object_getClass(controller), kEpisodesImpl);
 }
 
 #pragma mark - what Spotify counts without asking
@@ -266,10 +353,19 @@ static CGFloat localHeaderHeight(id self, SEL _cmd) {
 // HeaderLayout the content's and the content's plus the find bar's, and on HeaderContentLayout the content's
 // (device, 2026-12-13: 238, 310, 238). Left alone the header's content stops 72pt short and the find bar shows
 // at rest. Each is given the same room; one already raised matches neither number.
-static void addRoom(UIView *view, CGFloat bar) {
+static void addRoom(UIView *view, CGFloat height, CGFloat bar, CGFloat room) {
     for (NSLayoutConstraint *c in view.constraints) {
         if (c.firstAttribute != NSLayoutAttributeHeight || c.secondItem) continue;
-        if (fabs(c.constant - sBaseHeight) < 0.5 || fabs(c.constant - (sBaseHeight + bar)) < 0.5) c.constant += sRoom;
+        if (fabs(c.constant - height) < 0.5 || fabs(c.constant - (height + bar)) < 0.5) c.constant += room;
+    }
+}
+
+void SGRPlaylistRaiseFixed(UIView *layout, CGFloat height, CGFloat bar, CGFloat room) {
+    addRoom(layout, height, bar, room);
+    for (UIView *v = layout.superview; v; v = v.superview) {
+        if (!SGClassNamed(v.class, @"HeaderLayout")) continue;
+        addRoom(v, height, bar, room);
+        break;
     }
 }
 
@@ -296,13 +392,7 @@ CGFloat SGRPlaylistLikedPull(UIScrollView *list, CGFloat bar) {
 
 void SGRPlaylistLikedFit(UIView *layout, UIScrollView *list, UIView *bar) {
     if (!sRoom) return;
-    CGFloat height = bar.bounds.size.height;
-    addRoom(layout, height);
-    for (UIView *v = layout.superview; v; v = v.superview) {
-        if (!SGClassNamed(v.class, @"HeaderLayout")) continue;
-        addRoom(v, height);
-        break;
-    }
+    SGRPlaylistRaiseFixed(layout, sBaseHeight, bar.bounds.size.height, sRoom);
     if (!list || !bar) return;
     NSHashTable *holder = objc_getAssociatedObject(list, &kBarKey);
     if (holder.anyObject != bar) {
@@ -374,34 +464,41 @@ void SGRPlaylistArtistListed(UITableView *list) {
 // constraint on a layout guide of the content's view, and its HeaderLayout holds the same number twice more
 // (lldb on 9.2.4 in the simulator, 2026-12-21: 214 each). All three are given the room, and -forceLayoutUpdate has the
 // controller read them again. Spotify writes its own number back when the header's text changes, which is raised again.
-static char kRaisedKey, kRaisedAtKey;
+// On a phone on its side the number is the sideways header's, and Spotify's own is kept for the turn back.
+static char kSpotifysKey, kRaisedKey, kRaisedAtKey;
 
-void SGRPlaylistArtistFit(UIView *root, UIView *layout) {
+void SGRPlaylistArtistFit(UIView *root, UIView *layout, UIScrollView *list) {
     NSLayoutConstraint *height = nil;
     for (NSLayoutConstraint *c in root.constraints) {
         if (c.firstAttribute != NSLayoutAttributeHeight || c.secondItem || c.relation != NSLayoutRelationEqual) continue;
         if ([c.firstItem isKindOfClass:UILayoutGuide.class]) height = c;
     }
-    CGFloat base = height.constant;
-    if (base < 1 || fabs([objc_getAssociatedObject(root, &kRaisedKey) doubleValue] - base) < 0.5) return;
+    CGFloat was = height.constant;
+    if (was < 1) return;
+    BOOL ours = fabs([objc_getAssociatedObject(root, &kRaisedKey) doubleValue] - was) < 0.5;
+    CGFloat base = ours ? [objc_getAssociatedObject(root, &kSpotifysKey) doubleValue] : was;
+    CGFloat raised = SGRSideways(root) ? SGRSidewaysHeaderHeight() : base + coverRoom(YES) + kArtistRoom;
+    if (ours && fabs(raised - was) < 0.5) return;
     UIViewController *entity = nil;
     for (UIResponder *r = root; r && !entity; r = r.nextResponder) {
         if (SGClassNamed(r.class, @"SPTEntityHeaderViewController")) entity = (UIViewController *)r;
     }
     SEL update = NSSelectorFromString(@"forceLayoutUpdate");
     if (![entity respondsToSelector:update]) return;
-    CGFloat raised = base + coverRoom() + kArtistRoom;
+    objc_setAssociatedObject(root, &kSpotifysKey, @(base), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(root, &kRaisedKey, @(raised), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!objc_getAssociatedObject(root, &kRaisedAtKey))
+    // A turn moves a page at its rest off it as opening one does.
+    BOOL turned = ours && list.contentOffset.y <= 1 - was;
+    if (turned || !objc_getAssociatedObject(root, &kRaisedAtKey))
         objc_setAssociatedObject(root, &kRaisedAtKey, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (UIView *v = layout.superview; v && v != root; v = v.superview) {
         if (!SGClassNamed(v.class, @"HeaderLayout")) continue;
         for (NSLayoutConstraint *c in v.constraints) {
-            if (c.firstAttribute == NSLayoutAttributeHeight && !c.secondItem && fabs(c.constant - base) < 0.5) c.constant = raised;
+            if (c.firstAttribute == NSLayoutAttributeHeight && !c.secondItem && fabs(c.constant - was) < 0.5) c.constant = raised;
         }
     }
     height.constant = raised;
-    SGLog(@"redesign playlist: the header of an artist's liked songs %.0f -> %.0f", base, raised);
+    SGLog(@"redesign playlist: the header of an artist's liked songs %.0f -> %.0f", was, raised);
     // Not from inside the header's own layout pass, which this one lays out again.
     __weak UIViewController *weakEntity = entity;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -435,6 +532,8 @@ void SGRPlaylistArtistSettle(UIScrollView *list, UIView *root) {
         MSHookMessageEx(cls, sel, (IMP)likedHeaderHeight, (IMP *)&sOrigLikedHeight);
     if (!sOrigLocalHeight && isImpl(cls, kLocalImpl) && class_getInstanceMethod(cls, sel))
         MSHookMessageEx(cls, sel, (IMP)localHeaderHeight, (IMP *)&sOrigLocalHeight);
+    if (!sOrigEpisodesHeight && isImpl(cls, kEpisodesImpl) && class_getInstanceMethod(cls, sel))
+        MSHookMessageEx(cls, sel, (IMP)episodesHeaderHeight, (IMP *)&sOrigEpisodesHeight);
     return %orig;
 }
 %end
@@ -443,4 +542,10 @@ void SGRPlaylistArtistSettle(UIScrollView *list, UIView *root) {
     if (!SGRedesignedUI()) return;
     %init;
     SGRequireClasses(@[@"SPTFreeTierPlaylistEncoreBaseHeaderControllerImplementation"]);
+    // The Play capsule's ink is the field's color, read as the header is laid out, and a new cover's color comes after
+    // that: the header is laid out once more, or a change of colors left the old cover's ink on the new one.
+    [NSNotificationCenter.defaultCenter addObserverForName:SGRFieldColorChangedNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        // Every field posts, the player's too.
+        for (UIView *layout in sWaiting.allObjects) if (SGRPlaylistFieldOn(layout) == note.object) [layout setNeedsLayout];
+    }];   // posted on main: SGRArtworkField
 }

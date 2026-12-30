@@ -28,7 +28,7 @@ static char kFieldKey;
 
 #pragma mark - the page's field
 
-static SGRArtworkField *fieldOn(UIView *view) {
+SGRArtworkField *SGRPlaylistFieldOn(UIView *view) {
     for (UIView *v = view; v; v = v.superview) {
         SGRArtworkField *field = objc_getAssociatedObject(v, &kFieldKey);
         if (field) return field;
@@ -37,16 +37,16 @@ static SGRArtworkField *fieldOn(UIView *view) {
 }
 
 UIColor *SGRPlaylistFieldColor(UIView *view) {
-    SGRArtworkField *field = fieldOn(view);
+    SGRArtworkField *field = SGRPlaylistFieldOn(view);
     return field.fieldColor ?: SGRNeutralField();
 }
 
 void SGRPlaylistSetArtwork(UIView *view, UIImage *image) {
-    if (image) [fieldOn(view) setArtwork:image identity:nil animated:YES];
+    if (image) [SGRPlaylistFieldOn(view) setArtwork:image identity:nil animated:YES];
 }
 
 void SGRPlaylistShowPage(UIView *view) {
-    [fieldOn(view) showPage];
+    [SGRPlaylistFieldOn(view) showPage];
 }
 
 static SGRArtworkField *fieldIn(UIView *page) {
@@ -118,12 +118,21 @@ static SGRArtworkField *putFieldUnder(UIView *page) {
 // The class is FTPTouchCancellingCollectionView up to 9.2.2 and FTPPlaylistCollectionView in 9.2.4 (the %ctor).
 %hook SGRPlaylistList
 - (void)layoutSubviews {
+    // On its side 9.1.x adds the notch to margins that already hold the songs in a column (seen on 9.1.90, 2026-12-22).
+    if (SGRAppTurns()) ((UIView *)self).insetsLayoutMarginsFromSafeArea = NO;
     %orig;
     UIScrollView *list = (UIScrollView *)self;
     if (list.backgroundColor && SGIsBaseSurface(list.backgroundColor.CGColor)) list.backgroundColor = UIColor.clearColor;
     SGRPlaylistLikedScrolled(list);
+    SGRPlaylistSquareScrolled(list);
     for (UIView *sub in list.subviews) {
-        if ([sub isMemberOfClass:UICollectionViewCell.class]) SGRClearCellPaint(sub);
+        if (![sub isMemberOfClass:UICollectionViewCell.class]) continue;
+        SGRClearCellPaint(sub);
+        // A new one gets its label after this pass, and a playlist too short to need a scroll has no next one.
+        static char kSeenKey;
+        if (objc_getAssociatedObject(sub, &kSeenKey)) continue;
+        objc_setAssociatedObject(sub, &kSeenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        dispatch_async(dispatch_get_main_queue(), ^{ SGRClearCellPaint(sub); });
     }
 }
 %end
@@ -159,7 +168,7 @@ static SGRArtworkField *putFieldUnder(UIView *page) {
         @"ios-feature-freetierplaylist.pin_curation_actions": @NO,
     });
     if (!SGRedesignedUI()) return;
-    NSString *list = NSClassFromString(@"_TtC35ListUXPlatform_FreeTierPlaylistImpl25FTPPlaylistCollectionView")
+    NSString *list = SGFindClass(@"_TtC35ListUXPlatform_FreeTierPlaylistImpl25FTPPlaylistCollectionView")
         ? @"_TtC35ListUXPlatform_FreeTierPlaylistImpl25FTPPlaylistCollectionView"
         : @"_TtC35ListUXPlatform_FreeTierPlaylistImpl32FTPTouchCancellingCollectionView";
     %init(SGRPlaylistList = NSClassFromString(list));

@@ -21,7 +21,9 @@
 // id=YourLibraryHeader.search and id=YourLibraryHeader.plus; and under the row
 // YourLibraryHeaderContentFiltersView {0, 110} 402x49.33, the chips. Recents is hidden on the account the tree
 // is of; the header's model shows it where it says isRecentsAvailable, a clock between the spacer and Search
-// (issue #21), and it goes to the trailing edge with the others. A folder (trees/continuous/1.txt:325-344)
+// (issue #21), and it goes to the trailing edge with the others. Spotify 9.2.10 can add its Download Center before
+// Search (id=YourLibraryHeader.downloadCenter, 40pt wide where the others are 48pt); it keeps
+// that place, so Search and the plus stay where they are without it. A folder (trees/continuous/1.txt:325-344)
 // is the same header under YourLibrary_FolderImpl, with id=YourLibraryFolderHeader.back at the leading edge,
 // its title, then contextMenu, plus and play or pause, and the chips at {0, 118}.
 //
@@ -52,18 +54,18 @@
 #import "Redesigned/ContextMenu/SGRContextMenuRows.h"
 #import "Redesigned/ContextMenu/ContextMenu.h"
 #import "Redesigned/Search/Search.h"
+#import "Redesigned/Theme/AppLook.h"
 
 NSString *const SGRLibraryListIdentifier = @"YourLibraryContent.collectionView";
 
-// Spotify's own inset for the header's controls: a 48pt button flush against the header's trailing edge has its
-// 24pt glyph 20pt from the screen, and the 32pt avatar inside its own 48pt box 16pt from it, which is the
-// margin Home gives the avatar.
-static const CGFloat kRowInset = 8;
+// From the header's trailing edge to the last control's 48pt box. The glass around the controls stops 2pt inside the box
+// (kGroupPad), so it ends at the page's margin of 16, as Home's does.
+static const CGFloat kRowInset = 14;
 static char kTitleKey, kRowWatchedKey, kGroupGlassKey, kFolderGroupKey;
-static char kRecentsKey, kSearchKey, kPlusKey, kHeaderTitleKey;
+static char kRecentsKey, kSearchKey, kDownloadsKey, kPlusKey, kHeaderTitleKey;
 static char kRoundGlassKey;
 static char kBackKey, kMenuKey, kFolderPlusKey, kPlayKey, kPauseKey, kFolderTitleKey;
-static char kChipsKey, kChipGlassKey;
+static char kChipsKey, kChipRowKey, kChipGlassKey;
 static char kHeaderFadeKey;
 
 static void vanish(UIView *view) {
@@ -150,16 +152,18 @@ static NSMutableArray<UIView *> *controlsIn(UIView *header, NSArray<NSString *> 
 }
 
 // Puts the controls at the header's trailing edge, the last of them flush against it and each keeping the width
-// it has, and answers where the leading edge of the first of them fell.
+// it has, and answers where the leading edge of the first of them fell. Right to left that edge is the left one, and the
+// controls stand in the opposite order.
 static CGFloat placeTrailing(UIView *header, NSArray<UIView *> *controls) {
-    CGFloat right = header.bounds.size.width - kRowInset;
+    BOOL rtl = SGRRightToLeft(header);
+    CGFloat right = rtl ? kRowInset + SGRSideInsets(header).left : header.bounds.size.width - kRowInset - SGRSideInsets(header).right;
     for (UIView *control in controls.reverseObjectEnumerator) {
         CGFloat width = control.bounds.size.width;
         // The center is where Auto Layout put the control, whatever transform is on it; its frame is not.
         CGFloat natural = [control.superview convertPoint:CGPointZero toView:header].x + control.center.x - width / 2;
-        CGAffineTransform move = CGAffineTransformMakeTranslation(right - width - natural, 0);
+        CGAffineTransform move = CGAffineTransformMakeTranslation((rtl ? right : right - width) - natural, 0);
         if (!CGAffineTransformEqualToTransform(control.transform, move)) control.transform = move;
-        right -= width;
+        right += rtl ? width : -width;
     }
     return right;
 }
@@ -216,7 +220,8 @@ static UILabel *titleIn(UIView *header) {
     return title;
 }
 
-// The title Spotify's own says, so it follows the app's language, in the Music app's size on the row's middle.
+// The title Spotify's own says, so it follows the app's language, in the Music app's size on the row's middle. `leading` is
+// where it starts and `trailing` the edge of the first control, which are right and left of it right to left.
 static void layoutTitle(UIView *header, UIView *spotifyTitle, CGFloat leading, CGFloat trailing, CGFloat middle) {
     UILabel *title = titleIn(header);
     NSString *text = textIn(spotifyTitle);
@@ -228,8 +233,15 @@ static void layoutTitle(UIView *header, UIView *spotifyTitle, CGFloat leading, C
     if (![title.font isEqual:font]) title.font = font;
 
     CGFloat height = ceil(font.lineHeight);
-    CGRect frame = CGRectMake(leading, round(middle - height / 2), MAX(0, trailing - SGRGrid - leading), height);
+    BOOL rtl = SGRRightToLeft(header);
+    CGFloat left = rtl ? trailing + SGRGrid : leading, right = rtl ? leading : trailing - SGRGrid;
+    CGRect frame = CGRectMake(left, round(middle - height / 2), MAX(0, right - left), height);
     if (!CGRectEqualToRect(title.frame, frame)) title.frame = frame;
+}
+
+static CGFloat titleStart(UIView *header) {
+    CGFloat start = SGRContentStart(header);
+    return SGRRightToLeft(header) ? header.bounds.size.width - start : start;
 }
 
 #pragma mark - the two headers
@@ -249,9 +261,10 @@ static NSArray<UIView *> *placeRoot(UIView *header) {
     SGRWatchLibraryCreateMenu(plus);
     if (SGBelowiOS26()) SGRWatchLegacyLibraryCreateDropdown(plus);
     vanish(spotifyTitle);
-    static const void *keys[] = {&kRecentsKey, &kSearchKey, &kPlusKey};
+    static const void *keys[] = {&kRecentsKey, &kDownloadsKey, &kSearchKey, &kPlusKey};
     NSMutableArray<UIView *> *trailing = controlsIn(header, @[
-        @"YourLibraryHeader.recents", @"YourLibraryHeader.search", @"YourLibraryHeader.plus",
+        @"YourLibraryHeader.recents", @"YourLibraryHeader.downloadCenter", @"YourLibraryHeader.search",
+        @"YourLibraryHeader.plus",
     ], keys, SGBelowiOS26());
     UIView *face = SGFirstView(header, ^BOOL(UIView *view) {
         return isFace(view) && view.bounds.size.width > 1;
@@ -264,7 +277,7 @@ static NSArray<UIView *> *placeRoot(UIView *header) {
     BOOL shared = YES;
     for (UIView *control in trailing) shared = shared && control.superview == host;
     BOOL grouped = shared && trailing.count > 1;
-    UIView *pane = SGRGlassGroupPill(host, grouped ? trailing : @[], &kGroupGlassKey, 44, kGroupPad);
+    UIView *pane = SGRGlassGroupPill(host, grouped ? trailing : @[], &kGroupGlassKey, 44, kGroupPad, kGroupPad);
     if (pane && SGUseLegacyGlass()) SGRUnclipUpTo(pane.superview, ^BOOL(UIView *v) { return v == header; });
     for (UIView *control in trailing) {
         UIView *round = objc_getAssociatedObject(control, &kRoundGlassKey);
@@ -273,8 +286,9 @@ static NSArray<UIView *> *placeRoot(UIView *header) {
     }
 
     CGRect row = SGFrameIn(trailing.firstObject, header);
-    layoutTitle(header, spotifyTitle, SGRSideMargin, leading, CGRectGetMidY(row));
+    layoutTitle(header, spotifyTitle, titleStart(header), leading, CGRectGetMidY(row));
     for (UIView *control in trailing) watchRow(control.superview, header, placeRoot);
+    SGRLookDressHeader(header);
     return trailing;
 }
 
@@ -291,7 +305,9 @@ static NSArray<UIView *> *placeFolder(UIView *header) {
     ], keys, NO);
     if (!placed.count && !back) return placed;
 
-    CGFloat trailingEdge = placed.count ? placeTrailing(header, placed) : header.bounds.size.width - kRowInset;
+    BOOL rtl = SGRRightToLeft(header);
+    CGFloat trailingEdge = placed.count ? placeTrailing(header, placed)
+        : rtl ? kRowInset + SGRSideInsets(header).left : header.bounds.size.width - kRowInset - SGRSideInsets(header).right;
     if (SGBelowiOS26() && back.bounds.size.width >= 1) SGRGlassInside(back, &kRoundGlassKey, 44);
     UIView *more = SGRFindByIdentifier(header, @"YourLibraryFolderHeader.contextMenu", &kMenuKey);
     UIView *plus = SGRFindByIdentifier(header, @"YourLibraryFolderHeader.plus", &kFolderPlusKey);
@@ -302,7 +318,7 @@ static NSArray<UIView *> *placeFolder(UIView *header) {
     }
     UIView *host = more.superview ?: plus.superview;
     BOOL grouped = pair.count > 1 && more.superview == plus.superview;
-    UIView *pane = SGRGlassGroupPill(host, grouped ? pair : @[], &kFolderGroupKey, 44, kGroupPad);
+    UIView *pane = SGRGlassGroupPill(host, grouped ? pair : @[], &kFolderGroupKey, 44, kGroupPad, kGroupPad);
     for (UIView *control in pair) {
         UIView *round = objc_getAssociatedObject(control, &kRoundGlassKey);
         if (pane) round.hidden = YES;
@@ -311,7 +327,7 @@ static NSArray<UIView *> *placeFolder(UIView *header) {
 
     if (back) [placed insertObject:back atIndex:0];
     CGRect rowFrame = SGFrameIn(placed.firstObject, header);
-    CGFloat leading = back ? CGRectGetMaxX(rowFrame) + SGRGrid : SGRSideMargin;
+    CGFloat leading = !back ? titleStart(header) : rtl ? CGRectGetMinX(rowFrame) - SGRGrid : CGRectGetMaxX(rowFrame) + SGRGrid;
     layoutTitle(header, spotifyTitle, leading, trailingEdge, CGRectGetMidY(rowFrame));
     for (UIView *control in placed) watchRow(control.superview, header, placeFolder);
     return placed;
@@ -637,6 +653,11 @@ static void layoutRoot(UIView *page) {
     [header layoutIfNeeded];
     SGRLibraryWash(page, header);
     SGRLibraryClearScrim(header);
+    if (SGRAppTurns() && !SGSpotifyUses92Architecture()) {
+        // 9.1.x starts its chips at the screen's edge, on its side under the notch (seen on 9.1.90, 2026-12-22).
+        UIScrollView *row = (UIScrollView *)SGRFindByIdentifier(header, @"Layout.CollectionView", &kChipRowKey);
+        row.contentInsetAdjustmentBehavior = SGRSideways(header) ? UIScrollViewContentInsetAdjustmentAlways : UIScrollViewContentInsetAdjustmentNever;
+    }
     if (SGBelowiOS26()) {
         glassChips(header);
         UIView *filters = childNamed(header, @"YourLibraryHeaderContentFiltersView");
@@ -698,12 +719,22 @@ static void layoutFolder(UIView *page) {
     %orig;
     layoutRoot((UIView *)self);
 }
+
+- (void)safeAreaInsetsDidChange {
+    %orig;
+    SGRLayOutAgain((UIView *)self);
+}
 %end
 
 %hook _TtC22YourLibrary_FolderImpl10FolderView
 - (void)layoutSubviews {
     %orig;
     layoutFolder((UIView *)self);
+}
+
+- (void)safeAreaInsetsDidChange {
+    %orig;
+    SGRLayOutAgain((UIView *)self);
 }
 %end
 

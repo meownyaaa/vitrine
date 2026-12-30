@@ -10,11 +10,20 @@
 // `english` in the app language, or `english` itself (nil for nil). Exact text only: a format string is looked
 // up before it is filled in.
 NSString *SGL(NSString *english);
+// The code of the language SGL answers in.
+NSString *SGLanguageInUse(void);
+// That language with the phone's region, for dates, numbers and lengths of time.
+NSLocale *SGLanguageLocale(void);
+// A length of time in the app language ("30s", "5m 3s", "1h 52m"), in as many of `units` as it has: a unit at zero
+// is left out.
+NSString *SGLDuration(NSTimeInterval seconds, NSCalendarUnit units);
+// The time skipping or trimming has saved, in its two largest units.
+NSString *SGLTimeSaved(NSTimeInterval seconds);
 
-// The languages there are tables for, in the order the App language page lists them.
+// The languages there are tables for, in the order the Settings language page lists them.
 NSArray<NSString *> *SGLanguageCodes(void);
-// A language's name in itself ("Deutsch") and in English ("German").
+// A language's name in itself ("Deutsch") and in the language in use ("German", "niemiecki"), which iOS knows.
 NSString *SGLanguageName(NSString *code);
-NSString *SGLanguageEnglishName(NSString *code);
+NSString *SGLanguageTranslatedName(NSString *code);
 // The table Spotify's own language picks, nil when there is none for it (English is shown then).
 NSString *SGLanguageOfSpotify(void);

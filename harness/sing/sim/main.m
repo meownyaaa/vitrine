@@ -20,6 +20,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <stdatomic.h>
+#import "Shared/Lyrics/Lyrics.h"
 #import "Shared/Sing/Sing.h"
 #import "Shared/Sing/SGSingLoader.h"
 
@@ -52,13 +53,18 @@ static id sg_watcher, sg_reported, sg_player;
 typedef NS_ENUM(NSInteger, SGHarnessClock) { SGHarnessClockReport, SGHarnessClockRestamp, SGHarnessClockDecoded };
 static SGHarnessClock sg_clock;
 
-void SGAddPlayerStateObserver(id observer) {
+__attribute__((weak)) void SGAddPlayerStateObserver(id observer) {
     sg_watcher = observer;
 }
 
-id SGPlayerState(void) {
+__attribute__((weak)) id SGPlayerState(void) {
     return sg_reported;
 }
+// Shared/Player/EpisodeOffer.x's: the song plays on another device.
+__attribute__((weak)) BOOL SGPlaysElsewhere(void) { return NO; }
+// A song has no speed of its own here, so neither is called.
+void SGReportPlayerStateAgain(void) {}
+void SGNowPlayingSetRate(double rate) {}
 
 // Shared/Lyrics/KaraokeSource.x's: the player the lyrics read and seek, the mock below, sent the line's time in seconds.
 @class SPTPlayerState;
@@ -71,14 +77,25 @@ id SGKaraokePlayer(void) {
     return sg_player;
 }
 
+// The song has no lyrics, so Karaoke follows none. songs.m gives its own.
+#define SONGS __attribute__((weak))
+SONGS NSString *SGKaraokePlayingTrack(void) { return nil; }
+SONGS NSArray<SGKaraokeLine *> *SGKaraokeLinesForTrack(NSString *trackID) { return nil; }
+void SGKaraokeRequestLyrics(NSString *trackID) {}
+SONGS BOOL SGKaraokeRuns(void) { return NO; }
+SONGS NSInteger SGKaraokePositionMs(void) { return -1; }
+SONGS NSInteger SGLyricsTrackOffsetMs(NSString *trackID) { return 0; }
+SONGS SGKaraokeTiming SGKaraokeLinesTiming(NSArray<SGKaraokeLine *> *lines) { return SGKaraokeTimingNone; }
+
 void SGKaraokeSeek(NSInteger ms) {
     [sg_player seekTo:ms / 1000.0];
 }
 
-// Shared/HeadGestures' head motion, for spatial voice: none in the simulator, so the voice stays ahead.
-void SGHeadMotionListen(NSString *name, void (^handler)(id motion)) {}
+// Shared/HeadGestures' head motion, for the stage: none in the simulator, so the stage stays ahead. Weak here and above,
+// for page.m's own.
+__attribute__((weak)) void SGHeadMotionListen(NSString *name, void (^handler)(id motion)) {}
 void SGHeadMotionAskPermission(void) {}
-BOOL SGHeadGesturesAvailable(void) {
+__attribute__((weak)) BOOL SGHeadGesturesAvailable(void) {
     return NO;
 }
 
@@ -423,7 +440,7 @@ static void check(OSStatus status, const char *what) {
     [self after:27 do:^{
         CHECK(SGSingHeldLead() > 2, @"after the seek the lead is built again (%.2f s)", SGSingHeldLead());
         [self checkPosition:@"seven seconds after the seek, with no report since,"];
-        // At As sung with Spatial voice off and no page reading the lines, Sing rests.
+        // At As sung with nothing on the stage and no page reading the lines, Sing rests.
         SGSetSingLevel(1);
     }];
     [self after:29 do:^{

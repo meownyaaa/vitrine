@@ -1,6 +1,7 @@
 // What the harness does not compile: the accent hook (SGRAccent.x) and the repaint hook (SGRRepaint.x).
 #import <UIKit/UIKit.h>
 UIColor *SGRAccentColor(void) { return nil; }
+BOOL SGRAccentSwap(CGFloat *r, CGFloat *g, CGFloat *b) { return NO; }
 __weak UIView *sgr_nowPlayingRoot = nil;
 NSHashTable<UIView *> *sgr_nowPlayingPainted = nil;
 __weak UIView *sgr_lyricsCardRoot = nil;
@@ -21,3 +22,18 @@ __weak UIView *sgr_sheetChromeRoot = nil;
 void SGRWatchSheetPaint(UIView *root) {}
 // SGRSheetPills.x, for Encore's chips with a pill: the harness's chips are the Library's own, which have none.
 BOOL SGRPillIsSelected(UIView *pill) { return NO; }
+
+// SGRRepaint.x.
+#import "Redesigned/Kit/SGRRepaint.h"
+void SGRHoldClear(UIView *view) {}
+
+// LibraryPlayingColour.x, off by default, and the Create menus: the harness opens none.
+#import "Redesigned/Library/Library.h"
+#import "Redesigned/ContextMenu/ContextMenu.h"
+#import "Redesigned/ContextMenu/SGRContextMenuRows.h"
+void SGRLibraryWash(UIView *page, UIView *header) {}
+void SGRWatchLibraryCreateMenu(UIView *source) {}
+void SGRWatchLegacyLibraryCreateDropdown(UIView *source) {}
+
+// Theme/LookPages.x: the Standard app look, which leaves the header as it is.
+void SGRLookDressHeader(UIView *header) {}

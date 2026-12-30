@@ -19,6 +19,7 @@
 #import "Headers/SPTPlayer.h"
 #import "Shared/Haptics/SGHapticRelay.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
+#import "Shared/Player/PlayerVoice.h"
 #import <notify.h>
 
 // How often to look while the player's track lags behind the info.
@@ -107,6 +108,11 @@ static NSString *lineFor(NSDictionary *info, double elapsed, NSTimeInterval *wai
     // state set, which its next start clears.
     if (sg_coverLyrics && SGLockCoverLyricsWanted() && SGLockCoverLyricsPicked()) {
         *wait = -1;   // looked at again as the lyrics go
+        return nil;
+    }
+    // The info is the DJ's, and Spotify sends the song's when that is heard.
+    if (SGPlayerVoice()) {
+        *wait = -1;
         return nil;
     }
     SPTPlayerState *state = [(id<SPTPlayer>)SGKaraokePlayer() state];
@@ -263,7 +269,8 @@ static void lookNow(void) {
 
 %hook MPNowPlayingInfoCenter
 - (void)setNowPlayingInfo:(NSDictionary *)info {
-    if (sg_resending) {
+    // The timer's own write, on main. Spotify can set the info from another thread in that moment.
+    if (NSThread.isMainThread && sg_resending) {
         %orig;
         return;
     }
@@ -313,14 +320,15 @@ static void lookNow(void) {
     // compared on the writing thread and handed to main without waiting only when it moved (AGENTS.md).
     static NSInteger delay;
     delay = SGKaraokeDelayMs();
-    [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification object:nil queue:nil
-                                                usingBlock:^(NSNotification *note) {
-        SGPrefsChanged();
+    void (^compare)(void) = ^{
         NSInteger now = SGKaraokeDelayMs();
         if (now == delay) return;
         delay = now;
         dispatch_async(dispatch_get_main_queue(), ^{ lookNow(); });
-    }];
+    };
+    SGObservePrefs(compare);
+    [NSNotificationCenter.defaultCenter addObserverForName:SGLyricsDelayDidChangeNotification object:nil queue:nil
+                                                usingBlock:^(NSNotification *note) { compare(); }];
     // The large cover's lyrics coming or going: the artist back at once, or the line.
     static int areaToken;
     notify_register_dispatch(kSGRelayLockGestureArea, &areaToken, dispatch_get_main_queue(), ^(int t) {

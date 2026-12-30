@@ -40,6 +40,13 @@ if [ ! -f "$CACHE/.from" ] || [ "$IPA" -nt "$CACHE/.from" ] || [ "$(cat "$CACHE/
 fi
 APP="$(ls -d "$CACHE"/Payload/*.app | head -1)"
 
+# The flag table is compiled in, and make flags or sim-build.sh may have read it from another Spotify since.
+VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Info.plist")"
+if ! head -1 "$ROOT/tweak/Sources/Shared/Flags/SGFlagList.m" 2>/dev/null | grep -qF "from Spotify $VERSION."; then
+  echo "the flag table is not the one of this app's Spotify, $VERSION: run make flags IPA=\"path.ipa\" with the IPA of $VERSION" >&2
+  exit 1
+fi
+
 # A build with FLEX carries the phone driver (tweak/Makefile, SG_DRIVER). Theos rebuilds by file times
 # alone, so a change of the flag cleans first.
 DRIVER=0
@@ -53,6 +60,10 @@ fi
 # The linked dylib is taken from Theos's objects, with no .deb packed around it.
 echo "==> building tweak"
 env -u MAKELEVEL gmake -C "$ROOT/tweak" SG_DRIVER="$DRIVER" >/dev/null
+# An app built with --clover: what Clover looks up in the tweak has to be there still.
+[ ! -f "$APP/Frameworks/Shaders.dylib" ] || "$ROOT/scripts/check-clover.py" "$ROOT/tweak/.theos/obj/spotifyglass.dylib"
+# The same for one built with --pixie.
+[ ! -f "$APP/Frameworks/SpotifyAudioProbe.dylib" ] || "$ROOT/scripts/check-pixie.py" "$ROOT/tweak/.theos/obj/spotifyglass.dylib"
 mkdir -p "$(dirname "$STAMP")"
 printf '%s' "$DRIVER" > "$STAMP"
 

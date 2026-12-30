@@ -2,7 +2,15 @@
 // screen, laid out with the constraints 9.1.78 makes (see the README for the addresses), under Spotify's
 // class names, with Spotify's message bar (Offline, Private Session) able to come in under the tab bar.
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import "Core/SGPrefs.h"
 #import "Core/SGViewTree.h"
+#import "Redesigned/Navbar/Navbar.h"
+#import "Redesigned/Navbar/TabBarColor.h"
+#import "Shared/Haptics/Haptics.h"
+#import "Shared/Navigation/TabItems.h"
+#import "Settings/SGMotion.h"
 
 #pragma mark - Spotify's classes, by the names the hooks look for
 
@@ -42,6 +50,32 @@
 @end
 @implementation _TtGC7SwiftUI14_UIHostingViewV19Jam_AttachmentsImpl13JamHatElement_
 @end
+
+// The label Spotify writes a line of the bar in, which NowPlayingBar.x reads the text from (`marquee`).
+@interface _TtCE14Encore_TextKitO16EncoreFoundation6Encore12MarqueeLabel : UIView
+@end
+@implementation _TtCE14Encore_TextKitO16EncoreFoundation6Encore12MarqueeLabel
+@end
+
+// A swipe page of the bar with a title and artists too long for it, under Spotify's identifiers.
+static UIView *longPage(CGRect frame) {
+    UIView *page = [[UIView alloc] initWithFrame:frame], *unit = [[UIView alloc] initWithFrame:page.bounds];
+    page.accessibilityIdentifier = @"now-playing-bar-page";
+    page.clipsToBounds = YES;
+    unit.accessibilityIdentifier = @"Components.UI.PageInformationUnitNowPlayingBar";
+    [page addSubview:unit];
+    CGFloat y = 0;
+    for (NSString *text in @[@"A made up title that is too long", @"A first made up artist, a second one, a third one"]) {
+        UIView *line = [[_TtCE14Encore_TextKitO16EncoreFoundation6Encore12MarqueeLabel alloc] initWithFrame:CGRectMake(0, y, frame.size.width, 20)];
+        line.accessibilityIdentifier = @"Encore.MarqueeLabel";
+        UILabel *label = [[UILabel alloc] initWithFrame:line.bounds];
+        label.text = text;
+        [line addSubview:label];
+        [unit addSubview:line];
+        y += 20;
+    }
+    return page;
+}
 
 static BOOL sgJam;
 static __weak UIView *sgJamStrip;
@@ -116,7 +150,7 @@ static __weak UIView *sgJamStrip;
     UIStackView *lines = [[UIStackView alloc] initWithArrangedSubviews:@[title, artist]];
     lines.axis = UILayoutConstraintAxisVertical;
     lines.frame = CGRectMake(56, 8, 200, 40);
-    [card addSubview:lines];
+    [card addSubview:[NSProcessInfo.processInfo.arguments containsObject:@"marquee"] || [NSProcessInfo.processInfo.arguments containsObject:@"under"] || [NSProcessInfo.processInfo.arguments containsObject:@"turns"] || [NSProcessInfo.processInfo.arguments containsObject:@"endless"] ? longPage(CGRectMake(56, 8, 180, 40)) : lines];
     UIButton *play = [UIButton systemButtonWithImage:[UIImage systemImageNamed:@"play.fill"] target:nil action:nil];
     play.tintColor = UIColor.whiteColor;
     play.frame = CGRectMake(330, 12, 32, 32);
@@ -160,8 +194,10 @@ static __weak UIView *sgJamStrip;
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 30; }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"row" forIndexPath:path];
-    cell.backgroundColor = path.row == 29 ? [UIColor colorWithRed:0.1 green:0.3 blue:0.6 alpha:1] : UIColor.blackColor;
-    cell.textLabel.textColor = UIColor.whiteColor;
+    // `white`: a light page under the bars.
+    BOOL white = [NSProcessInfo.processInfo.arguments containsObject:@"white"];
+    cell.backgroundColor = path.row == 29 ? [UIColor colorWithRed:0.1 green:0.3 blue:0.6 alpha:1] : white ? UIColor.whiteColor : UIColor.blackColor;
+    cell.textLabel.textColor = white && path.row != 29 ? UIColor.blackColor : UIColor.whiteColor;
     cell.textLabel.text = path.row == 29 ? @"Last row of the list" : [NSString stringWithFormat:@"Row %ld", (long)path.row + 1];
     return cell;
 }
@@ -174,14 +210,30 @@ static __weak UIView *sgJamStrip;
 @interface _TtC23NavigationUI_TabBarImpl19TabBarContainerImpl : UIViewController
 @property (nonatomic, strong) UILayoutGuide *compactGuide;
 @property (nonatomic, strong) UIView *bar;
+@property (nonatomic, strong) UIViewController *open;
 @end
 @implementation _TtC23NavigationUI_TabBarImpl19TabBarContainerImpl
 - (UILayoutGuide *)compactTabBarHeightLayoutGuide { return self.compactGuide; }
 - (UIView *)tabBarView { return self.bar; }
 - (void)setSelectedViewController:(UIViewController *)controller {}
+- (UIViewController *)selectedViewController { return self.open; }
 
-// A tap on a mock item does what Spotify's does to the bar: its label goes white and the others gray.
+// A tap on a mock item does what Spotify's does to the bar: its label goes white and the others gray. Spotify's own
+// selectedViewController is another by the time it returns, and Home tapped on Home scrolls its list to the top there and
+// then (both seen on 9.1.90). Create pops a menu and changes neither.
 + (void)tapped:(UITapGestureRecognizer *)tap {
+    if ([tap.view isKindOfClass:_TtC25CreateMenu_TabBarItemImpl24CreateMenuTabBarItemView.class]) return;
+    _TtC23NavigationUI_TabBarImpl19TabBarContainerImpl *tabs = nil;
+    for (UIResponder *r = tap.view; r && !tabs; r = r.nextResponder) if ([r isKindOfClass:self]) tabs = (id)r;
+    UIViewController *home = tabs.childViewControllers.firstObject;
+    BOOL isHome = tap.view == tap.view.superview.subviews.firstObject;
+    static UIViewController *others;
+    if (!others) others = [UIViewController new];
+    if (isHome && tabs.open == home) {
+        UITableView *list = (UITableView *)home.view;
+        [list setContentOffset:CGPointMake(0, -list.adjustedContentInset.top) animated:YES];
+    }
+    tabs.open = isHome ? home : others;
     for (UIView *item in tap.view.superview.subviews) {
         for (UIView *sub in item.subviews) {
             if ([sub isKindOfClass:UILabel.class]) ((UILabel *)sub).textColor = item == tap.view ? UIColor.whiteColor : [UIColor colorWithWhite:0xB3 / 255.0 alpha:1];
@@ -218,6 +270,7 @@ static UIView *item(Class cls, NSString *title, NSString *symbol, BOOL active) {
 
     SGHarnessPage *page = [SGHarnessPage new];
     [self addChildViewController:page];
+    self.open = page;
     page.view.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:page.view];
     [page didMoveToParentViewController:self];
@@ -414,6 +467,7 @@ static NSArray<UITabBar *> *systemBarsIn(UIView *root) {
 }
 
 extern __weak UIView *sgHarnessLitTab;
+extern NSInteger sgHarnessTabTaps;
 
 static UIView *stockItem(SGHarnessChrome *chrome, NSString *title) {
     for (UIView *item in SGRowIn(chrome.tabs.bar).arrangedSubviews) {
@@ -433,6 +487,16 @@ static void pick(SGHarnessChrome *chrome, NSString *title) {
             [bar.delegate tabBar:bar didSelectItem:item];
         }
     }
+}
+
+static void feel(NSString *what, NSInteger times, void (^act)(void)) {
+    NSInteger before = sgHarnessTabTaps;
+    act();
+    // A list on its way to the top is felt 0.05 s later.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSInteger got = sgHarnessTabTaps - before;
+        NSLog(@"[harness] %@ %@: %ld taps", got == times ? @"  ok  " : @"FAILED", what, (long)got);
+    });
 }
 
 static void reportSelection(SGHarnessChrome *chrome, NSString *moment) {
@@ -489,6 +553,33 @@ static void report(SGHarnessChrome *chrome, NSString *moment) {
     for (UIView *v in stock.subviews) {
         if ([NSStringFromClass(v.class) isEqualToString:@"SGRBarFade"]) NSLog(@"[harness] %@ fade %@", moment, NSStringFromCGRect([v convertRect:v.bounds toView:window]));
     }
+}
+
+// The tint of the glass under each bar that shows, and the color its tabs were given: `rgb` and black or white, or with
+// -1 the bar's own dark and white. The glass is asked for the way UIKit draws it, so a tint UIKit dropped on its own pass is seen.
+static void checkColor(SGHarnessChrome *chrome, NSInteger rgb, NSString *moment) {
+    for (UITabBar *bar in systemBarsIn(chrome.tabs.bar)) {
+        if (bar.hidden) continue;
+        id glass = ((id (*)(id, SEL))objc_msgSend)(platterIn(bar), NSSelectorFromString(@"_background"));
+        UIColor *tint = ((UIColor *(*)(id, SEL))objc_msgSend)(glass, @selector(tintColor));
+        CGFloat r = 0, g = 0, b = 0;
+        [tint getRed:&r green:&g blue:&b alpha:NULL];
+        NSInteger got = tint ? lround(r * 255) << 16 | lround(g * 255) << 8 | lround(b * 255) : -1;
+        // The appearance the bar is in decides what the tabs that are not open are drawn in, whatever their labels' own
+        // textColor says; pictures (`show=`) prove that UIKit draws them so.
+        UIUserInterfaceStyle style = bar.traitCollection.userInterfaceStyle;
+        BOOL tinted = rgb < 0 ? (tint == SGRTabBarGlassTint(platterIn(bar)) || [tint isEqual:SGRTabBarGlassTint(platterIn(bar))]) : got == rgb;
+        BOOL ink = rgb < 0 ? style == UIUserInterfaceStyleDark
+            : [bar.tintColor isEqual:SGRTabBarInk()] && style == (SGRTabBarInk() == UIColor.blackColor ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark);
+        NSLog(@"[harness] %@ %@: glass %@, tabs %@", tinted && ink ? @"  ok  " : @"FAILED", moment,
+              tint ? [NSString stringWithFormat:@"#%06lX", (long)got] : @"untinted", style == UIUserInterfaceStyleLight ? @"black" : @"white");
+    }
+}
+
+static void setColor(SGHarnessChrome *chrome, NSInteger rgb) {
+    SGSetInt(SGRKeyTabBarColor, rgb);
+    [chrome.tabs.bar setNeedsLayout];
+    [chrome.tabs.bar layoutIfNeeded];
 }
 
 // Every title the glass bars show, and whether UIKit cut it short: the width its text needs at the
@@ -548,6 +639,30 @@ static void check(SGHarnessChrome *chrome, NSString *moment) {
     NSLog(@"[harness] %@ check: %@ | circle %@ (shown %@) | card %@ (shown moved %.0f) | %lu animations | %@", moment,
           minimized ? @"minimized" : @"expanded", NSStringFromCGRect(circle), NSStringFromCGRect(shownCircle), NSStringFromCGRect(card),
           shownCard ? shownCard.transform.m42 : 0, (unsigned long)running, inStep ? @"IN STEP" : @"OUT OF STEP");
+}
+
+// The most layout passes of the glass bar in one turn of the run loop. Anything on the platter that asks the bar for
+// another pass as the platter moves never lets a turn end once the bar is minimized: Spotify hung (#602). About 10 is usual.
+static const NSUInteger kMostPasses = 40;
+static NSUInteger sgPasses, sgMostPasses;
+
+static void watchPasses(void) {
+    Method layout = class_getInstanceMethod(NSClassFromString(@"SGRSystemTabBar"), @selector(layoutSubviews));
+    void (*was)(id, SEL) = (void (*)(id, SEL))method_getImplementation(layout);
+    method_setImplementation(layout, imp_implementationWithBlock(^(UIView *bar) {
+        if (++sgPasses > kMostPasses) {
+            // The main thread would never get to log it.
+            NSLog(@"[harness] passes: FAILED, more than %lu layout passes of the bar in one turn, %@", (unsigned long)kMostPasses, SGRTabBarMinimized() ? @"minimized" : @"expanded");
+            exit(1);
+        }
+        was(bar, @selector(layoutSubviews));
+    }));
+    CFRunLoopObserverRef turn = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeWaiting, true, LONG_MAX, ^(CFRunLoopObserverRef observer, CFRunLoopActivity activity) {
+        sgMostPasses = MAX(sgMostPasses, sgPasses);
+        sgPasses = 0;
+    });
+    CFRunLoopAddObserver(CFRunLoopGetMain(), turn, kCFRunLoopCommonModes);
+    CFRelease(turn);
 }
 
 // The list from its top, `drag` points up (a scroll down) or down (a scroll back up), let go moving.
@@ -662,6 +777,41 @@ static NSString *const kWatched[4] = {@"platter", @"glyph", @"split platter", @"
 }
 @end
 
+#pragma mark - long lines in the bar
+
+extern void SGHarnessSetPaused(BOOL paused);
+extern void SGHarnessNoSong(void);
+extern void SGHarnessSetCovered(BOOL covered);
+extern void SGHarnessSetSong(NSString *uri);
+
+// The turn each of the bar's two lines was given, title first: NSNull for a line that has none.
+static NSArray *turnsIn(UIView *root) {
+    NSMutableArray *turns = [NSMutableArray array];
+    if ([NSStringFromClass(root.class) isEqualToString:@"SGMarqueeLabel"]) {
+        return @[[root.subviews.firstObject.layer animationForKey:@"sg.marquee"] ?: NSNull.null];
+    }
+    for (UIView *sub in root.subviews) [turns addObjectsFromArray:turnsIn(sub)];
+    return turns;
+}
+
+static BOOL sg_lowPower;   // what `endless` has the phone say
+
+static void checkTurns(SGHarnessChrome *chrome, NSString *moment, BOOL (^right)(NSArray *turns, CFTimeInterval now)) {
+    NSArray *turns = turnsIn(chrome.npb);
+    CFTimeInterval now = CACurrentMediaTime();
+    NSMutableString *seen = [NSMutableString string];
+    for (id turn in turns) {
+        if (turn == NSNull.null) [seen appendString:@" [no turn]"];
+        else [seen appendFormat:@" [from %+.2f s to %+.2f s]", [turn beginTime] - now, [turn beginTime] + [turn duration] - now];
+    }
+    NSLog(@"[harness] marquee: %@ %@:%@", turns.count == 2 && right(turns, now) ? @"  ok  " : @"FAILED", moment, seen);
+}
+
+static BOOL still(NSArray *turns) { return turns[0] == NSNull.null && turns[1] == NSNull.null; }
+static BOOL together(NSArray *turns) {
+    return turns[0] != NSNull.null && turns[1] != NSNull.null && fabs([turns[0] beginTime] - [turns[1] beginTime]) < 0.1;
+}
+
 #pragma mark - the app
 
 // Before every %ctor, so the redesign's gate reads on.
@@ -687,6 +837,7 @@ static void after(double seconds, dispatch_block_t block) {
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    watchPasses();
     SGHarnessChrome *chrome = [SGHarnessChrome new];
     self.window.rootViewController = chrome;
     [self.window makeKeyAndVisible];
@@ -709,7 +860,10 @@ static void after(double seconds, dispatch_block_t block) {
     if ([mode isEqualToString:@"mini"]) {
         after(1.0, ^{ SGRSetTabBarMinimized(YES, YES); });
         after(3.5, ^{ SGRSetTabBarMinimized(NO, YES); });
-        after(5.0, ^{ report(chrome, @"expanded again"); });
+        after(5.0, ^{
+            report(chrome, @"expanded again");
+            NSLog(@"[harness] passes: ok, at most %lu layout passes of the bar in one turn", (unsigned long)sgMostPasses);
+        });
     }
     // `tap`: the bar minimized at 1 s, then what a finger on the leading circle lands on, and that tap played.
     if ([mode isEqualToString:@"tap"]) {
@@ -748,6 +902,7 @@ static void after(double seconds, dispatch_block_t block) {
     // Every check at rest should be IN STEP with no animations left.
     if ([mode isEqualToString:@"turns"]) {
         UITableView *list = (UITableView *)chrome.tabs.childViewControllers.firstObject.view;
+        SGHarnessSetPaused(YES);   // with no song the bar does not minimize (`nosong`)
         after(0.7, ^{ [list setContentOffset:CGPointMake(0, -list.adjustedContentInset.top) animated:NO]; });
         after(1.0, ^{ fling(chrome, 250); });
         after(1.3, ^{ check(chrome, @"minimizing"); });
@@ -765,6 +920,26 @@ static void after(double seconds, dispatch_block_t block) {
         after(7.8, ^{ fling(chrome, 250); });
         after(7.95, ^{ fling(chrome, -150); });
         after(9.5, ^{ check(chrome, @"after four quick turns"); });
+    }
+    // `nosong`: a fling down with no song in the player leaves the bar as it is, one with a song minimizes it, and the
+    // moment without one between two songs does not move it.
+    if ([mode isEqualToString:@"nosong"]) {
+        UITableView *list = (UITableView *)chrome.tabs.childViewControllers.firstObject.view;
+        void (^expect)(BOOL, NSString *) = ^(BOOL minimized, NSString *moment) {
+            NSLog(@"[harness] nosong: %@ %@: %@", SGRTabBarMinimized() == minimized ? @"  ok  " : @"FAILED", moment, SGRTabBarMinimized() ? @"minimized" : @"expanded");
+        };
+        after(0.7, ^{ [list setContentOffset:CGPointMake(0, -list.adjustedContentInset.top) animated:NO]; });
+        after(1.0, ^{ fling(chrome, 250); });
+        after(2.4, ^{ expect(NO, @"scrolled with no song"); });
+        // Room to scroll again after the report at 2.5 takes the list to its end.
+        after(2.7, ^{ [list setContentOffset:CGPointMake(0, 300) animated:NO]; SGHarnessSetPaused(YES); });
+        after(3.0, ^{ fling(chrome, 250); });
+        after(4.4, ^{ expect(YES, @"scrolled with a song"); });
+        after(4.7, ^{
+            SGHarnessNoSong();
+            SGHarnessSetSong(@"spotify:track:second");
+        });
+        after(6.0, ^{ expect(YES, @"another song started"); });
     }
     // `motion`: a minimize and an expand, each turned back 0.15 s in, and four turns 0.1 s apart, sampled every
     // frame (SGHarnessSampler). No largest step should be much over a spring's, nothing should be made anew while it
@@ -867,6 +1042,178 @@ static void after(double seconds, dispatch_block_t block) {
         after(3.5, ^{ pick(chrome, @"Home"); });
         after(4.5, ^{ reportSelection(chrome, @"after Home"); });
     }
+    // `color`: the glass tinted, minimized and expanded again, another color, a tab picked, and the tint taken off.
+    if ([mode isEqualToString:@"color"]) {
+        setColor(chrome, -1);
+        after(1.0, ^{ checkColor(chrome, -1, @"none picked"); });
+        after(1.1, ^{ setColor(chrome, 0xFA2D48); });
+        after(1.6, ^{ checkColor(chrome, 0xFA2D48, @"red"); });
+        after(1.7, ^{ SGRSetTabBarMinimized(YES, YES); });
+        after(3.0, ^{ checkColor(chrome, 0xFA2D48, @"red, minimized"); });
+        after(3.1, ^{ SGRSetTabBarMinimized(NO, YES); });
+        after(4.4, ^{ checkColor(chrome, 0xFA2D48, @"red, expanded again"); });
+        after(4.5, ^{ setColor(chrome, 0xFFE600); });
+        after(5.0, ^{ checkColor(chrome, 0xFFE600, @"yellow"); });
+        after(5.1, ^{ pick(chrome, @"Search"); });
+        after(6.0, ^{ checkColor(chrome, 0xFFE600, @"yellow, another tab"); });
+        after(6.1, ^{ setColor(chrome, -1); });
+        after(6.6, ^{ checkColor(chrome, -1, @"taken off again"); });
+    }
+    // `feel`: how often the tap of Vibrations > Controls plays for each thing that can happen on the bar.
+    if ([mode isEqualToString:@"feel"]) {
+        SGSetEnabled(SGKeyTabHaptics, YES);
+        UITableView *list = (UITableView *)chrome.tabs.childViewControllers.firstObject.view;
+        after(2.7, ^{ [list setContentOffset:CGPointMake(0, -list.adjustedContentInset.top) animated:NO]; });
+        after(3.2, ^{ feel(@"Home tapped again at its top", 0, ^{ pick(chrome, @"Home"); }); });
+        after(3.7, ^{ feel(@"Search opened", 1, ^{ pick(chrome, @"Search"); }); });
+        after(4.2, ^{ feel(@"Search tapped again", 0, ^{ pick(chrome, @"Search"); }); });
+        after(4.7, ^{ feel(@"Create's menu", 0, ^{ pick(chrome, @"Create"); }); });
+        after(5.2, ^{ feel(@"Home opened by the app", 0, ^{ forwardTap(stockItem(chrome, @"Home")); }); });
+        after(5.7, ^{ [list setContentOffset:CGPointMake(0, 400) animated:NO]; });
+        after(6.2, ^{ feel(@"Home tapped again, down its list", 1, ^{ pick(chrome, @"Home"); }); });
+        after(7.2, ^{
+            sgHarnessLitTab = stockItem(chrome, @"Your Library");
+            feel(@"Create's menu over a tab of the mod's own", 0, ^{ pick(chrome, @"Create"); });
+        });
+        after(7.7, ^{
+            sgHarnessLitTab = stockItem(chrome, @"Your Library");
+            feel(@"Home tapped with a tab of the mod's own open over it", 1, ^{ pick(chrome, @"Home"); });
+        });
+        UIView *own = [NSClassFromString(@"SGRTabItemView") new];
+        after(8.2, ^{ feel(@"a tab of the mod's own", 1, ^{ SGRNavbarPassTap(own, chrome.tabs.bar, nil); }); });
+        after(8.7, ^{ feel(@"the same one again", 0, ^{ SGRNavbarPassTap(own, chrome.tabs.bar, own); }); });
+        after(9.2, ^{
+            SGSetEnabled(SGKeyTabHaptics, NO);
+            feel(@"Search opened with Switching tabs off", 0, ^{ pick(chrome, @"Search"); });
+            SGSetEnabled(SGKeyTabHaptics, YES);
+        });
+    }
+    // `marquee`: a title and artists that scroll. No turn may begin while the song is paused, one under way runs to its end,
+    // and the shorter line waits for the longer one, so that both rest at the same time.
+    if ([mode isEqualToString:@"marquee"]) {
+        SGHarnessSetPaused(NO);
+        after(1.5, ^{
+            checkTurns(chrome, @"playing, both lines leave together", ^BOOL(NSArray *turns, CFTimeInterval now) { return together(turns) && [turns[0] beginTime] > now; });
+            SGHarnessSetPaused(YES);
+        });
+        after(6, ^{
+            checkTurns(chrome, @"paused in the rest, neither line leaves", ^BOOL(NSArray *turns, CFTimeInterval now) { return still(turns); });
+            SGHarnessSetPaused(NO);
+        });
+        after(10.5, ^{
+            __block CFTimeInterval first = 0, last = 0;
+            checkTurns(chrome, @"played again, both lines move", ^BOOL(NSArray *turns, CFTimeInterval now) {
+                if (!together(turns)) return NO;
+                first = [turns[0] beginTime] + [turns[0] duration] - now;
+                last = [turns[1] beginTime] + [turns[1] duration] - now;
+                return [turns[0] beginTime] < now && last > first + 1;
+            });
+            if (!last) return;
+            after(first + 0.3, ^{
+                checkTurns(chrome, @"the title is back, and waits for the artists", ^BOOL(NSArray *turns, CFTimeInterval now) {
+                    return !still(turns) && turns[0] != NSNull.null && turns[1] != NSNull.null && [turns[0] beginTime] >= [turns[1] beginTime] + [turns[1] duration] + 2.9;
+                });
+            });
+            after(last + 1, ^{ checkTurns(chrome, @"both are back, and leave together again", ^BOOL(NSArray *turns, CFTimeInterval now) { return together(turns) && [turns[0] beginTime] > now; }); });
+            after(last + 4.5, ^{
+                SGHarnessSetPaused(YES);
+                checkTurns(chrome, @"paused on the way, both lines go on", ^BOOL(NSArray *turns, CFTimeInterval now) { return together(turns) && [turns[0] beginTime] < now; });
+            });
+            after(last * 2 + 8, ^{ checkTurns(chrome, @"both are back, and stay", ^BOOL(NSArray *turns, CFTimeInterval now) { return still(turns); }); });
+        });
+    }
+    // `under`: the same lines while the song plays under the open player.
+    if ([mode isEqualToString:@"under"]) {
+        SGHarnessSetPaused(NO);
+        after(1.5, ^{
+            checkTurns(chrome, @"playing, both lines leave together", ^BOOL(NSArray *turns, CFTimeInterval now) { return together(turns) && [turns[0] beginTime] > now; });
+            SGHarnessSetCovered(YES);
+        });
+        after(6, ^{
+            checkTurns(chrome, @"under the player, neither line leaves", ^BOOL(NSArray *turns, CFTimeInterval now) { return still(turns); });
+            SGHarnessSetCovered(NO);
+        });
+        after(7, ^{ checkTurns(chrome, @"the player is gone, both leave together", ^BOOL(NSArray *turns, CFTimeInterval now) { return together(turns) && [turns[0] beginTime] > now; }); });
+    }
+    // `turns`: two turns, then rest. A layout pass starts no other; a new song, its lines the same, and the app coming to the front do.
+    if ([mode isEqualToString:@"turns"]) {
+        SGHarnessSetPaused(NO);
+        BOOL (^leaves)(NSArray *, CFTimeInterval) = ^BOOL(NSArray *turns, CFTimeInterval now) { return together(turns) && [turns[0] beginTime] > now; };
+        BOOL (^rests)(NSArray *, CFTimeInterval) = ^BOOL(NSArray *turns, CFTimeInterval now) { return still(turns); };
+        NSArray<UIView *> *(^lines)(void) = ^{
+            NSMutableArray *found = [NSMutableArray array];
+            void (^__block look)(UIView *) = ^(UIView *root) {
+                if ([NSStringFromClass(root.class) isEqualToString:@"SGMarqueeLabel"]) [found addObject:root];
+                for (UIView *sub in root.subviews) look(sub);
+            };
+            look(chrome.npb);
+            return found;
+        };
+        after(1.5, ^{ checkTurns(chrome, @"the first turn", leaves); });
+        after(15, ^{ checkTurns(chrome, @"the second turn", leaves); });
+        // One inside the other: two late timers can be let off together.
+        after(32, ^{
+            checkTurns(chrome, @"both rest after it", rests);
+            for (UIView *line in lines()) [line setNeedsLayout];
+            after(1, ^{
+                checkTurns(chrome, @"a layout pass starts none", rests);
+                SGHarnessSetSong(@"spotify:track:second");
+                after(1, ^{ checkTurns(chrome, @"a new song starts them", leaves); });
+                after(33, ^{
+                    checkTurns(chrome, @"both rest again", rests);
+                    [NSNotificationCenter.defaultCenter postNotificationName:UIApplicationWillEnterForegroundNotification object:UIApplication.sharedApplication];
+                    after(1, ^{ checkTurns(chrome, @"the app at the front starts them", leaves); });
+                });
+            });
+        });
+    }
+    // `endless`: the switches of Settings/SGMotion.h. Long titles go round without end, each line in its own time and also
+    // while the song is paused, until the switch is off; Low Power Mode stops them unless its own switch is on.
+    if ([mode isEqualToString:@"endless"]) {
+        void (^flip)(NSString *, BOOL) = ^(NSString *key, BOOL on) {
+            SGSetEnabled(key, on);
+            [NSNotificationCenter.defaultCenter postNotificationName:SGMotionChangedNotification object:nil];
+        };
+        void (^lowPower)(BOOL) = ^(BOOL on) {
+            sg_lowPower = on;
+            [NSNotificationCenter.defaultCenter postNotificationName:NSProcessInfoPowerStateDidChangeNotification object:nil];
+        };
+        // On the shared object's own class, which is a subclass with its own answer.
+        method_setImplementation(class_getInstanceMethod(object_getClass(NSProcessInfo.processInfo), @selector(isLowPowerModeEnabled)), imp_implementationWithBlock(^BOOL(id info) { return sg_lowPower; }));
+        BOOL (^leaves)(NSArray *, CFTimeInterval) = ^BOOL(NSArray *turns, CFTimeInterval now) { return together(turns) && [turns[0] beginTime] > now; };
+        BOOL (^rests)(NSArray *, CFTimeInterval) = ^BOOL(NSArray *turns, CFTimeInterval now) { return still(turns); };
+        BOOL (^both)(NSArray *, CFTimeInterval) = ^BOOL(NSArray *turns, CFTimeInterval now) { return turns[0] != NSNull.null && turns[1] != NSNull.null; };
+        SGSetEnabled(SGKeyMotionTitles, YES);
+        SGSetEnabled(SGKeyMotionLowPower, NO);
+        SGHarnessSetPaused(YES);
+        after(2, ^{ checkTurns(chrome, @"endless, both lines leave while paused", leaves); });
+        after(50, ^{
+            checkTurns(chrome, @"endless, both go on after their second turn, each in its own time", ^BOOL(NSArray *turns, CFTimeInterval now) { return both(turns, now) && !together(turns); });
+            flip(SGKeyMotionTitles, NO);
+            after(1, ^{
+                checkTurns(chrome, @"switched off while paused, both rest", rests);
+                SGHarnessSetPaused(NO);
+                after(1, ^{
+                    checkTurns(chrome, @"switched off and playing, both leave together", leaves);
+                    lowPower(YES);
+                    after(1, ^{
+                        checkTurns(chrome, @"Low Power Mode stops them", rests);
+                        flip(SGKeyMotionLowPower, YES);
+                        after(1, ^{
+                            checkTurns(chrome, @"its switch has them leave", leaves);
+                            flip(SGKeyMotionLowPower, NO);
+                            after(1, ^{
+                                checkTurns(chrome, @"and with it off they rest again", rests);
+                                lowPower(NO);
+                            });
+                        });
+                    });
+                });
+            });
+        });
+    }
+    // `show=<rgb>`: that color (0xRRGGBB as a number) and nothing else, for a picture; with `mini`, minimized.
+    for (NSString *word in args) if ([word hasPrefix:@"show="]) setColor(chrome, [word substringFromIndex:5].integerValue);
     // `pick`: Search picked at 2 s and Home at 4 s, which bar selects what logged after each.
     if ([mode isEqualToString:@"pick"]) {
         after(2.0, ^{ pick(chrome, @"Search"); });

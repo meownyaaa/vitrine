@@ -4,19 +4,27 @@
 // system font at the same size, with the weight its name ends in. The rounded, serif and monospaced designs
 // reach the system font too, so the mod's own text follows. An imported family and a family iOS carries
 // take its place at the same size, each weight as the family's nearest face. Read at launch.
+//
+// The redesign's own text is the system's, so there "Default" is the system font for Spotify's text as well, and the
+// text of a row (Spotify's 16) comes at Apple's body size, 17, whatever the font. Spotify measures its boxes with
+// the font it is given here, so nothing of a row is cut.
 #import <CoreText/CoreText.h>
 #import "Core/SGCore.h"
 #import "Shared/Fonts/Fonts.h"
 
 static SGAppFont sg_font;
-static NSString *sg_family;   // the chosen family: one iOS carries, or the imported one once Core Text has it
+static BOOL sg_redesigned;
+static NSString *sg_family;   // the chosen family iOS carries
+static NSArray<UIFontDescriptor *> *sg_faces;   // or the faces of the imported one
+static NSSet<NSString *> *sg_namesakes;   // the imported faces that carry a name of Spotify's, its old Circular for one
+static NSCache<NSNumber *, UIFont *> *sg_weights;   // the imported face made for each weight, which stays good when its file is replaced
 static NSCache<NSString *, UIFont *> *sg_made;   // the font made for each request of Spotify's: its name, size and weight
 
 // A font name ("SpotifyMixUI-Bold") or family name ("Spotify Mix UI", which is how Spotify's text components ask) of
 // Spotify's: the family name has spaces, and matching only the font name left most of the app in Spotify's font.
 static BOOL spotifys(NSString *name) {
     if (!name.length) return NO;
-    return [name hasPrefix:@"Circular"] || [name hasPrefix:@"SpotifyMix"] || [name hasPrefix:@"Spotify Mix"];
+    return [name hasPrefix:@"CircularSp"] || [name hasPrefix:@"Circular Sp"] || [name hasPrefix:@"SpotifyMix"] || [name hasPrefix:@"Spotify Mix"];
 }
 
 // The weight a descriptor's attributes ask for: its traits', else its variable font's weight axis ('wght', 100 to 900), else
@@ -53,6 +61,20 @@ static UIFontDescriptorSystemDesign designOf(SGAppFont font) {
 // The family's upright face nearest the weight, so an italic file in the family never stands in for regular
 // text. Its name is not Spotify's, so the descriptor hook passes it through.
 static UIFont *family(CGFloat size, UIFontWeight weight) {
+    if (sg_font == SGAppFontSpotifyMix) {
+        // By name through Core Text, which answers another font until Spotify has registered its own.
+        NSString *name = weight >= UIFontWeightSemibold ? @"SpotifyMixUI-Bold" : @"SpotifyMixUI-Regular";
+        UIFont *font = CFBridgingRelease(CTFontCreateWithName((__bridge CFStringRef)name, size, NULL));
+        return [font.fontName isEqualToString:name] ? font : nil;
+    }
+    if (sg_faces) {
+        UIFont *face = [sg_weights objectForKey:@(weight)];
+        if (!face) {
+            face = CFBridgingRelease(CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)SGFontFaceNearest(sg_faces, weight), size, NULL));
+            [sg_weights setObject:face forKey:@(weight)];
+        }
+        return CFBridgingRelease(CTFontCreateCopyWithAttributes((__bridge CTFontRef)face, size, NULL, NULL));
+    }
     UIFontDescriptor *descriptor = [UIFontDescriptor fontDescriptorWithFontAttributes:@{
         UIFontDescriptorFamilyAttribute: sg_family,
         UIFontDescriptorTraitsAttribute: @{UIFontWeightTrait: @(weight), UIFontSlantTrait: @0},
@@ -62,9 +84,32 @@ static UIFont *family(CGFloat size, UIFontWeight weight) {
 
 static UIFont *designed(UIFont *font) {
     if (sg_font < SGAppFontRounded || !font) return font;
-    if (sg_font >= SGAppFontCustom) return family(font.pointSize, [font.fontDescriptor.fontAttributes[UIFontDescriptorTraitsAttribute][UIFontWeightTrait] doubleValue]) ?: font;
+    // objectForKey:, since a system font's fontAttributes name a UI usage and no traits, and bold would read as regular.
+    if (sg_font >= SGAppFontCustom) return family(font.pointSize, [[font.fontDescriptor objectForKey:UIFontDescriptorTraitsAttribute][UIFontWeightTrait] doubleValue]) ?: font;
     UIFontDescriptor *descriptor = [font.fontDescriptor fontDescriptorWithDesign:designOf(sg_font)];
     return descriptor ? [UIFont fontWithDescriptor:descriptor size:font.pointSize] : font;
+}
+
+// Spotify's row text for each text size and Apple's body beside it. Spotify asks for the size it has already scaled, and
+// none of its other sizes lands on this one at the same text size (read off an album's rows at all twelve, 9.1.90). It
+// stops growing at the third of the accessibility sizes, and so does this.
+static CGFloat rowSize(CGFloat asked) {
+    static const struct { CGFloat spotify, apple; } kRow[] = {
+        {13, 14}, {14, 15}, {15, 16}, {16, 17}, {18, 19}, {20, 21}, {22, 23}, {26, 28}, {30, 33}, {38, 40}, {38, 40}, {38, 40},
+    };
+    static NSArray<UIContentSizeCategory> *categories;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        categories = @[
+            UIContentSizeCategoryExtraSmall, UIContentSizeCategorySmall, UIContentSizeCategoryMedium, UIContentSizeCategoryLarge,
+            UIContentSizeCategoryExtraLarge, UIContentSizeCategoryExtraExtraLarge, UIContentSizeCategoryExtraExtraExtraLarge,
+            UIContentSizeCategoryAccessibilityMedium, UIContentSizeCategoryAccessibilityLarge, UIContentSizeCategoryAccessibilityExtraLarge,
+            UIContentSizeCategoryAccessibilityExtraExtraLarge, UIContentSizeCategoryAccessibilityExtraExtraExtraLarge,
+        ];
+    });
+    UIContentSizeCategory now = UIApplication.sharedApplication.preferredContentSizeCategory;
+    NSUInteger row = now ? [categories indexOfObject:now] : NSNotFound;
+    return row != NSNotFound && kRow[row].spotify == asked ? kRow[row].apple : asked;
 }
 
 static UIFont *systemFor(NSString *name, CGFloat size) {
@@ -91,7 +136,8 @@ static CGFloat fitScale(UIFontWeight weight) {
             if ([made isEqualToString:face] && chosen) {
                 CGFloat theirs = [sample sizeWithAttributes:@{NSFontAttributeName: (__bridge UIFont *)spotify}].width;
                 CGFloat ours = [sample sizeWithAttributes:@{NSFontAttributeName: chosen}].width;
-                if (theirs > 0 && ours > theirs) scale = theirs / ours;
+                // The redesign's rows are San Francisco at Apple's own sizes, half a percent wider than Spotify's font.
+                if (theirs > 0 && ours > theirs && !(sg_redesigned && sg_font == SGAppFontSystem && ours < theirs * 1.01)) scale = theirs / ours;
                 [seen addObject:[NSString stringWithFormat:@"%@ %.0f against %.0f, %.0f%%", face, ours, theirs, scale * 100]];
             } else {
                 [seen addObject:[NSString stringWithFormat:@"%@ not found (%@)", face, made]];
@@ -122,7 +168,10 @@ static CGFloat fitScale(UIFontWeight weight) {
     NSString *name = attributes[UIFontDescriptorNameAttribute] ?: attributes[UIFontDescriptorFamilyAttribute];
     if (!spotifys(name)) return %orig;
     NSNumber *weight = weightAsked(attributes);
+    // An imported face with a name of Spotify's is made again here for another size or other digits, and stays as it is.
+    if (!weight && [sg_namesakes containsObject:name]) return %orig;
     CGFloat asked = size > 0 ? size : descriptor.pointSize;
+    if (sg_redesigned && (weight ? weight.doubleValue : weightOf(name)) == UIFontWeightRegular) asked = rowSize(asked);
     NSString *key = [NSString stringWithFormat:@"%@ %a %@", name, asked, weight];
     UIFont *font = [sg_made objectForKey:key];
     if (!font) {
@@ -142,7 +191,8 @@ static UIFont *designedCached(UIFont *font, CGFloat size, UIFontWeight weight, N
     UIFont *cached = [sg_made objectForKey:key];
     if (cached) return cached;
     UIFont *made = designed(font);
-    if (made) [sg_made setObject:made forKey:key];
+    // The same font back is one that could not be made yet, so it is asked for again.
+    if (made && made != font) [sg_made setObject:made forKey:key];
     return made;
 }
 
@@ -167,7 +217,7 @@ static UIFont *designedCached(UIFont *font, CGFloat size, UIFontWeight weight, N
 
 SGAppFont SGAppFontChosen(void) {
     NSInteger font = SGInt(SGKeyAppFont, SGAppFontSpotify);
-    return font >= SGAppFontSpotify && font <= SGAppFontFamily ? font : SGAppFontSpotify;
+    return font >= SGAppFontSpotify && font <= SGAppFontSpotifyMix ? font : SGAppFontSpotify;
 }
 
 NSArray<NSString *> *SGAppFontNames(void) {
@@ -183,27 +233,38 @@ NSArray<NSString *> *SGAppFontFamilies(void) {
 
 %ctor {
     sg_font = SGAppFontChosen();
-    if (sg_font == SGAppFontSpotify) return;
-    // A process-wide registration ends with the process, so the file is registered again before any hook
-    // runs. A file that is gone (a restored backup, a reinstall) leaves Spotify's font and keeps the choice,
-    // so importing again is all it takes; Circular imported as a file of its own needs nothing done either.
+    sg_redesigned = SGRedesignedUI();
+    // Files that are gone (a restored backup, a reinstall) leave the default font and keep the choice, so importing again
+    // is all it takes.
     if (sg_font == SGAppFontCustom) {
-        sg_family = SGRegisterCustomFont();
-        if (!sg_family || spotifys(sg_family)) {
-            SGLog(@"fonts: the imported font is not there, Spotify's stays");
-            return;
+        sg_faces = SGCustomFontFaces();
+        if (sg_faces.count) {
+            sg_namesakes = [NSSet setWithArray:[[sg_faces valueForKey:@"postscriptName"] filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *name, NSDictionary *bindings) {
+                return spotifys(name);
+            }]]];
+            sg_weights = [NSCache new];
+            SGRegisterCustomFont(sg_namesakes);
+        } else {
+            SGLog(@"fonts: the imported font is not there, the default stays");
+            sg_font = SGAppFontSpotify;
         }
     }
     if (sg_font == SGAppFontFamily) {
         NSString *name = [NSUserDefaults.standardUserDefaults stringForKey:SGKeyAppFontFamily];
-        if (![SGAppFontFamilies() containsObject:name]) {
-            SGLog(@"fonts: the family %@ is not on this iPhone, Spotify's stays", name);
-            return;
+        if ([SGAppFontFamilies() containsObject:name]) {
+            sg_family = name;
+        } else {
+            SGLog(@"fonts: the family %@ is not on this iPhone, the default stays", name);
+            sg_font = SGAppFontSpotify;
         }
-        sg_family = name;
     }
+    // Spotify Mix in the redesign leaves Spotify's own requests alone and takes the place of the system font, which the
+    // redesign's own text is made of. In the native look it is the default, with nothing to do.
+    BOOL mix = sg_font == SGAppFontSpotifyMix;
+    if (sg_font == SGAppFontSpotify && sg_redesigned) sg_font = SGAppFontSystem;
+    if (sg_font == SGAppFontSpotify || (mix && !sg_redesigned)) return;
     sg_made = [NSCache new];
-    %init;
-    if (sg_font >= SGAppFontRounded) %init(Designs);
-    SGLog(@"fonts: %@ in place of Spotify's", sg_family ?: SGAppFontNames()[sg_font]);
+    if (!mix) %init;
+    if (mix || sg_font >= SGAppFontRounded) %init(Designs);
+    SGLog(@"fonts: %@ in place of Spotify's", sg_font == SGAppFontCustom ? @"an imported font" : mix ? @"Spotify Mix" : sg_family ?: SGAppFontNames()[sg_font]);
 }

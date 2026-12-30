@@ -1,7 +1,8 @@
 // The saved composition of the redesign's bar, as NSUserDefaults property lists, apart from the native look's.
-#import "Core/SGCore.h"
+#import "Core/SGPrefs.h"
 #import "Navbar.h"
 #import "Shared/Navigation/Links.h"
+#import "Shared/Navigation/StockTabs.h"
 
 NSString *const SGRNavbarID = @"id";
 NSString *const SGRNavbarTitle = @"title";
@@ -16,15 +17,24 @@ static NSString *const kNavbarStock = @"spotifyglass.redesign.navbar.stock";
 static NSString *const kNavbarSplit = @"spotifyglass.redesign.navbar.apart";
 static NSString *const kNavbarSplitWas = @"spotifyglass.redesign.navbar.split";
 
-// Only property list types go in, so a corrupt read cannot be anything but an array of dictionaries.
+// A stored list can come from a settings file made by hand, so what it holds is checked here.
 static NSArray *listOfKind(NSString *key, Class kind) {
     NSArray *list = [NSUserDefaults.standardUserDefaults arrayForKey:key];
     for (id item in list) if (![item isKindOfClass:kind]) return @[];
     return list ?: @[];
 }
 
+// The entries of a list, without those that hold a value of another kind than Navbar.h gives.
+static NSArray<NSDictionary *> *entriesIn(NSString *key) {
+    NSArray<NSString *> *strings = @[SGRNavbarID, SGRNavbarTitle, SGRNavbarURI, SGRNavbarIcon, SGRNavbarCustomTitle, SGRNavbarIconSet];
+    return [listOfKind(key, NSDictionary.class) filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *entry, NSDictionary *bindings) {
+        for (NSString *name in strings) if (entry[name] && ![entry[name] isKindOfClass:NSString.class]) return NO;
+        return entry[SGRNavbarID] && (!entry[SGRNavbarHidden] || [entry[SGRNavbarHidden] isKindOfClass:NSNumber.class]);
+    }]];
+}
+
 NSArray<NSDictionary *> *SGRNavbarLayout(void) {
-    return listOfKind(kNavbarLayout, NSDictionary.class);
+    return entriesIn(kNavbarLayout);
 }
 
 // Kept between calls because the bar asks on every layout pass; main thread only. A reset or import restarts Spotify.
@@ -85,9 +95,16 @@ void SGRMigrateNavbarSplit(void) {
     [store removeObjectForKey:kNavbarSplitWas];
 }
 
+void SGRMigrateNavbarNames(void) {
+    NSArray *layout = SGStockTabsByID(SGRNavbarLayout()), *split = SGStockTabsByID(SGRNavbarSplit());
+    if (![layout isEqualToArray:SGRNavbarLayout()]) SGRSetNavbarLayout(layout);
+    if (![split isEqualToArray:SGRNavbarSplit()]) SGRSetNavbarSplit(split);
+}
+
 NSString *SGRNavbarShownTitle(NSDictionary *entry) {
     // The capsule bar keeps Spotify's names, so a name left from the glass bar is not shown for it.
-    return (SGRLegacyTabBarOn() ? nil : entry[SGRNavbarCustomTitle]) ?: entry[SGRNavbarTitle];
+    return (SGRLegacyTabBarOn() ? nil : entry[SGRNavbarCustomTitle])
+        ?: (entry[SGRNavbarURI] ? entry[SGRNavbarTitle] : SGStockTabTitle(entry[SGRNavbarID]));
 }
 
 NSDictionary *SGRNavbarStockEntry(NSString *ident) {
@@ -97,15 +114,19 @@ NSDictionary *SGRNavbarStockEntry(NSString *ident) {
 }
 
 NSArray<NSDictionary *> *SGRNavbarSplit(void) {
-    return listOfKind(kNavbarSplit, NSDictionary.class);
+    return entriesIn(kNavbarSplit);
 }
 
-// Below iOS 26 the capsule bar has one round button for the split tab, so it shows the last one set apart. Only the
-// bar reads it this way: the Split tabs page reads and writes the whole list, so an edit below iOS 26 keeps the rest
-// for iOS 26.
+BOOL SGRNavbarSplitsOne(void) {
+    return SGRLegacyTabBarOn() || SGRSystemTabBarOn();
+}
+
+// Below iOS 26 the capsule bar has one round button for the split tab, so it shows the last one set apart, and so does
+// the system's bar on an iPhone Duo. Only the bar reads it this way: the Split tabs page reads and writes the whole list,
+// so an edit below iOS 26 keeps the rest for iOS 26.
 NSArray<NSDictionary *> *SGRNavbarSplitShown(void) {
     NSArray<NSDictionary *> *split = SGRNavbarSplit();
-    if (split.count > 1 && SGRLegacyTabBarOn()) return @[split.lastObject];
+    if (split.count > 1 && SGRNavbarSplitsOne()) return @[split.lastObject];
     return split;
 }
 

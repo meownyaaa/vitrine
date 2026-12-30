@@ -5,6 +5,7 @@
 // Threading: any thread (the engine's queue reads the paths too); a library is made once.
 #import <os/lock.h>
 #import "Core/SGCore.h"
+#import "Core/SGFileName.h"
 #import "AudioEffects.h"
 #import "AudioEffectsApply.h"
 
@@ -81,7 +82,7 @@ NSString *SGDSPLibraryDirectory(SGDSPFileKind kind) {
     if (![NSFileManager.defaultManager fileExistsAtPath:directory isDirectory:&isDirectory] || !isDirectory) {
         NSError *error = nil;
         if (![NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:&error]) {
-            SGLog(@"dsp: the %@ library could not be made: %@", libraryName(kind), error);
+            SGLog(@"dsp: the %@ library could not be made: %@ %ld", libraryName(kind), error.domain, (long)error.code);
         } else {
             adoptEarlierLibrary(kind, documents, directory);
         }
@@ -125,45 +126,46 @@ static BOOL looksLike(SGDSPFileKind kind, NSData *data) {
 NSString *SGDSPImportFile(SGDSPFileKind kind, NSURL *url, NSError **error) {
     NSString *name = url.lastPathComponent;
     NSArray<NSString *> *extensions = SGDSPFileExtensions(kind);
-    NSString *kindName = kind == SGDSPFileImpulseResponse ? @"an impulse response" : kind == SGDSPFileDDC ? @"a DDC file" : @"a Liveprog script";
+    NSString *isNot = [NSString stringWithFormat:kind == SGDSPFileImpulseResponse ? SGL(@"%@ is not an impulse response") : kind == SGDSPFileDDC ? SGL(@"%@ is not a DDC file")
+                                                                                  : SGL(@"%@ is not a Liveprog script"), name ?: SGL(@"The file")];
     if (!name.length || [name hasPrefix:@"."] || ![extensions containsObject:name.pathExtension.lowercaseString]) {
-        if (error) *error = fileError([NSString stringWithFormat:@"%@ is not %@ (.%@)", name ?: @"The file", kindName,
-                                       [extensions componentsJoinedByString:@", ."]]);
+        if (error) *error = fileError([NSString stringWithFormat:@"%@. %@", isNot,
+                                       [NSString stringWithFormat:SGL(@"Pick a %@ file."), [@"." stringByAppendingString:[extensions componentsJoinedByString:@", ."]]]]);
         return nil;
     }
     BOOL scoped = [url startAccessingSecurityScopedResource];
-    NSError *readError = nil;
-    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&readError];
+    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
     if (scoped) [url stopAccessingSecurityScopedResource];
     if (!data) {
-        if (error) *error = readError ?: fileError([NSString stringWithFormat:@"%@ could not be read", name]);
+        if (error) *error = fileError([NSString stringWithFormat:SGL(@"%@ could not be read. Download it to this iPhone, then pick it again."), name]);
         return nil;
     }
     if (!looksLike(kind, data)) {
-        if (error) *error = fileError([NSString stringWithFormat:@"%@ is not %@", name, kindName]);
+        if (error) *error = fileError([NSString stringWithFormat:@"%@. %@", isNot, SGL(@"Pick another file.")]);
         return nil;
     }
     NSString *path = [SGDSPLibraryDirectory(kind) stringByAppendingPathComponent:name];
     NSError *writeError = nil;
     if (![data writeToFile:path options:NSDataWritingAtomic error:&writeError]) {
-        if (error) *error = writeError;
+        SGLog(@"dsp: a file not written to the %@ library: %@", libraryName(kind), SGErrorCode(writeError));
+        if (error) *error = fileError([NSString stringWithFormat:SGL(@"%@ could not be saved. Free some space on this device and try again."), name]);
         return nil;
     }
-    SGLog(@"dsp: %@ added to the %@ library (%lu bytes)", name, libraryName(kind), (unsigned long)data.length);
+    SGLog(@"dsp: a file added to the %@ library (%lu bytes)", libraryName(kind), (unsigned long)data.length);
     // A file replaced while an effect uses it is read again.
     if ([SGDSPString(fileKey(kind)) isEqualToString:name]) SGDSPApply(SGDSPEffectOf(fileKey(kind)));
     return name;
 }
 
 BOOL SGDSPDeleteFile(SGDSPFileKind kind, NSString *name) {
-    if (!name.length || ![name.lastPathComponent isEqualToString:name] || [name hasPrefix:@"."]) return NO;
+    if (!SGIsFileName(name) || [name hasPrefix:@"."]) return NO;
     NSString *path = [SGDSPLibraryDirectory(kind) stringByAppendingPathComponent:name];
     NSError *error = nil;
     if (![NSFileManager.defaultManager removeItemAtPath:path error:&error]) {
-        SGLog(@"dsp: %@ could not be deleted: %@", name, error);
+        SGLog(@"dsp: a file could not be deleted: %@ %ld", error.domain, (long)error.code);
         return NO;
     }
-    SGLog(@"dsp: %@ deleted from the %@ library", name, libraryName(kind));
+    SGLog(@"dsp: a file deleted from the %@ library", libraryName(kind));
     // The effect using it lets it go (and says the file is gone).
     if ([SGDSPString(fileKey(kind)) isEqualToString:name]) SGDSPApply(SGDSPEffectOf(fileKey(kind)));
     return YES;

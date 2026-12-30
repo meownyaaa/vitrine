@@ -5,12 +5,23 @@
 
 const CGFloat SGRSideMargin = 16;
 const CGFloat SGRGrid = 8;
-const CGFloat SGRRadiusArtwork = 12;
+const CGFloat SGRRadiusArtwork = 10;
 const CGFloat SGRRadiusCard = 16;
 const CGFloat SGRRadiusCover = 8;
+const CGFloat SGRRadiusHeaderCover = 10;
 const CGFloat SGRRadiusThumb = 6;
 const CGFloat SGRGlassCircleSize = 44;
 const CGFloat SGRTitlePadding = 18;
+
+CGFloat SGRSquareCoverSide(CGFloat width) { return MIN(width - 136, 304); }
+CGFloat SGRSquareCoverTop(CGFloat width) { return (width - SGRSquareCoverSide(width)) / 2 > 112 ? 68 : 114; }
+CGFloat SGRSpotifyCoverSide(CGFloat width) { return MIN(width - 160, 287); }
+void SGRSquareCoverShadow(CALayer *layer) {
+    layer.shadowColor = UIColor.blackColor.CGColor;
+    layer.shadowOpacity = 0.45;
+    layer.shadowRadius = 10;
+    layer.shadowOffset = CGSizeMake(0, 4);
+}
 const CGFloat SGRActionHeight = 48;
 const CGFloat SGRActionSpacing = 12;
 const CGFloat SGRGlassSpacing = 16;
@@ -42,6 +53,13 @@ UIColor *SGRSecondary(void) {
         contrast = [UIColor colorWithWhite:1 alpha:0.80];
     });
     return SGRIncreaseContrast() ? contrast : normal;
+}
+
+UIColor *SGRPageSecondary(void) {
+    static UIColor *normal;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ normal = [UIColor colorWithWhite:1 alpha:0.70]; });
+    return SGRIncreaseContrast() ? SGRSecondary() : normal;
 }
 
 UIColor *SGRTertiary(void) {
@@ -213,8 +231,9 @@ void SGRAnimateLayout(UIView *host, void (^animations)(void), void (^completion)
         SGRAnimate(SGRMotionLayout, animations, completion);
         return;
     }
-    // Snapshot the host, so the layout changes in place while the old picture dissolves.
+    // Snapshot the host, so the layout changes in place while the old picture dissolves. In the transition's own block it
+    // would still slide under the picture.
     [UIView transitionWithView:host duration:0.2
         options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-        animations:animations completion:completion];
+        animations:^{ [UIView performWithoutAnimation:animations]; } completion:completion];
 }

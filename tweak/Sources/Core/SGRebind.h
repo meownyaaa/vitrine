@@ -13,6 +13,10 @@
 // Returns YES when at least one slot named `symbol` (without the leading underscore) was repointed.
 // `original` receives what the first slot held, which is what the replacement calls on.
 BOOL SGRebindImport(const char *symbol, void *replacement, void **original);
+// The same for a function whose name is not in the binary's symbol table: Spotify's build strips the Swift names there, so
+// SGRebindImport says NO to them. It is looked up among what the loaded libraries export, and the slots that hold its
+// address are repointed. `original` receives that address.
+BOOL SGRebindStrippedImport(const char *symbol, void *replacement, void **original);
 
 // Where the import page cannot be written (a jailbreak that makes Spotify's __DATA_CONST unchangeable: an iPhone 11 on
 // Dopamine, iOS 17.5.1), the function itself is hooked with the jailbreak's own hooker, ElleKit's (Substrate's)
@@ -23,6 +27,10 @@ BOOL SGHookFunctionInline(void *function, void *replacement, void **original);
 // Whether the hooker found is the jailbreak's, not one the app brought inside its bundle: a jailbroken phone, whatever
 // way Vitrine came onto it.
 BOOL SGJailbroken(void);
+// Runs `then` on main, a moment after launch, on a jailbroken phone only. The first answer loads the hooker from four
+// places, 4 to 7 ms where none has it, so it is found off main. It is not looked for before the constructors are done:
+// they can run inside a dlopen (LiveContainer), whose lock the other thread would wait for while main waited for it.
+void SGIfJailbroken(void (^then)(void));
 // Whether `returnAddress` (__builtin_return_address(0) of a hooked function) is in the code of Spotify's binary, the
 // one SGRebindImport rebinds.
 BOOL SGCalledFromMainExecutable(void *returnAddress);

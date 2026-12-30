@@ -14,6 +14,7 @@ static NSString *const kGet = @"https://lrclib.net/api/get";
 static NSString *const kSearch = @"https://lrclib.net/api/search";
 // Line timing is only worth taking from a recording of about the same length as the one playing.
 static const NSInteger kLengthSlack = 4;
+static const NSTimeInterval kLookupHeadStart = 2;
 
 static NSDictionary<NSString *, NSString *> *headers(void) {
     return @{@"User-Agent": @"Vitrine " @SG_VERSION};
@@ -127,122 +128,228 @@ static NSInteger lengthOf(NSDictionary *record) {
     return [duration respondsToSelector:@selector(doubleValue)] ? (NSInteger)[duration doubleValue] : 0;
 }
 
-// How good a recording is for the track: words timed beat lines timed, which beat untimed, then the
-// closest length. With no length to go on, the fullest sheet wins — the search will happily rank a
-// seventeen second stub of a song above the song, and a stub is the one thing a length would have
-// caught.
-static BOOL betterRecord(NSDictionary *record, NSDictionary *best, NSInteger seconds) {
-    if (!best) return YES;
-    BOOL worded = [record[@"hasWordSync"] isEqual:@YES], wasWorded = [best[@"hasWordSync"] isEqual:@YES];
-    if (worded != wasWorded) return worded;
-    BOOL synced = [record[@"syncedLyrics"] isKindOfClass:NSString.class] && [record[@"syncedLyrics"] length];
-    BOOL wasSynced = [best[@"syncedLyrics"] isKindOfClass:NSString.class] && [best[@"syncedLyrics"] length];
-    if (synced != wasSynced) return synced;
-    if (seconds > 0) {
+static NSString *stringIn(NSDictionary *record, NSString *key) {
+    id value = record[key];
+    return [value isKindOfClass:NSString.class] ? value : @"";
+}
+
+// A record's words with no times.
+static NSString *wordsOf(NSDictionary *record) {
+    NSString *plain = stringIn(record, @"plainLyrics");
+    if (plain.length) return plain;
+    return [stringIn(record, @"syncedLyrics") stringByReplacingOccurrencesOfString:@"\\[[0-9:.]+\\]" withString:@"" options:NSRegularExpressionSearch range:NSMakeRange(0, stringIn(record, @"syncedLyrics").length)];
+}
+
+static NSArray<NSString *> *rowsOf(NSString *text) {
+    return [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+}
+
+// One copy of the track, and what it is weighed by.
+@interface SGLrcLibCopy : NSObject
+@property (nonatomic, strong) NSDictionary *record;
+@property (nonatomic, copy) NSString *words;     // letters and digits alone, to count the copies that say the same
+@property (nonatomic) BOOL worded, synced, masked;
+@property (nonatomic) NSInteger off;             // seconds from the track's length
+@property (nonatomic) NSUInteger agreeing;       // copies with these words, itself included
+@property (nonatomic) NSUInteger length;
+@end
+@implementation SGLrcLibCopy
+@end
+
+static NSArray<SGLrcLibCopy *> *copiesOf(NSArray<NSDictionary *> *records, NSInteger seconds) {
+    NSMutableArray<SGLrcLibCopy *> *copies = [NSMutableArray array];
+    NSCountedSet<NSString *> *said = [NSCountedSet set];
+    NSCharacterSet *others = NSCharacterSet.alphanumericCharacterSet.invertedSet;
+    for (NSDictionary *record in records) {
+        SGLrcLibCopy *copy = [SGLrcLibCopy new];
+        NSString *words = wordsOf(record);
+        copy.record = record;
+        copy.words = [[words.lowercaseString componentsSeparatedByCharactersInSet:others] componentsJoinedByString:@""];
+        copy.worded = timesWords(record);
+        copy.synced = stringIn(record, @"syncedLyrics").length > 0;
+        copy.masked = SGLyricsMaskedWords(rowsOf(words)) > 0;
         // A record without a length is the farthest off: nothing says it is not a stub.
-        NSInteger length = lengthOf(record), wasLength = lengthOf(best);
-        NSInteger off = length > 0 ? labs(length - seconds) : NSIntegerMax;
-        NSInteger wasOff = wasLength > 0 ? labs(wasLength - seconds) : NSIntegerMax;
-        if (off != wasOff) return off < wasOff;
+        NSInteger length = lengthOf(record);
+        copy.off = seconds <= 0 ? 0 : length > 0 ? labs(length - seconds) : NSIntegerMax;
+        copy.length = copy.synced ? stringIn(record, @"syncedLyrics").length : words.length;
+        if (copy.words.length) [said addObject:copy.words];
+        [copies addObject:copy];
     }
-    id text = synced ? record[@"syncedLyrics"] : record[@"plainLyrics"];
-    id wasText = wasSynced ? best[@"syncedLyrics"] : best[@"plainLyrics"];
-    NSUInteger len = [text isKindOfClass:NSString.class] ? [text length] : 0;
-    NSUInteger wasLen = [wasText isKindOfClass:NSString.class] ? [wasText length] : 0;
-    return len > wasLen;
+    for (SGLrcLibCopy *copy in copies) copy.agreeing = [said countForObject:copy.words];
+    return copies;
+}
+
+// How good a copy is for the track: words timed beat lines timed, which beat untimed. Then one with no word starred out, the
+// closest length and the text most copies share. The longest text comes last: with no length to go on, the search will happily
+// rank a seventeen second stub of a song above the song.
+static BOOL better(SGLrcLibCopy *copy, SGLrcLibCopy *best) {
+    if (!best) return YES;
+    if (copy.worded != best.worded) return copy.worded;
+    if (copy.synced != best.synced) return copy.synced;
+    if (copy.masked != best.masked) return best.masked;
+    if (copy.off != best.off) return copy.off < best.off;
+    if (copy.agreeing != best.agreeing) return copy.agreeing > best.agreeing;
+    return copy.length > best.length;
 }
 
 // The search ranks by its own lights, and its first hit is often another song of the artist's or the
 // song by someone else, so a record has to be the track (SongMatch.m) before its timing counts. The
 // artists are written as one name, joined however the uploader's tags had them.
-static NSArray<NSDictionary *> *matching(id found, SGLyricsQuery *query) {
+static NSArray<NSDictionary *> *matching(id found, SGLyricsQuery *query, NSInteger seconds) {
     NSMutableArray<NSDictionary *> *records = [NSMutableArray array];
     for (NSDictionary *record in [found isKindOfClass:NSArray.class] ? found : @[]) {
         if (![record isKindOfClass:NSDictionary.class]) continue;
         NSInteger length = lengthOf(record);
-        if (query.seconds > 0 && length > 0 && labs(length - query.seconds) > kLengthSlack) continue;
+        if (seconds > 0 && length > 0 && labs(length - seconds) > kLengthSlack) continue;
         NSString *artists = [record[@"artistName"] isKindOfClass:NSString.class] ? record[@"artistName"] : @"";
-        if (!SGLyricsSongRank(query.title, query.artist, record[@"trackName"], @[artists])) continue;
+        if (![record[@"trackName"] isKindOfClass:NSString.class] || !artists.length || SGLyricsRecordFit(@[record[@"trackName"]], @[artists], query.title, query.artist) < SGLyricsFitRead) continue;
         [records addObject:record];
     }
     return records;
 }
 
-static NSDictionary *bestOf(NSArray<NSDictionary *> *records, NSInteger seconds) {
-    NSDictionary *best = nil;
-    for (NSDictionary *record in records) {
-        if (betterRecord(record, best, seconds)) best = record;
-    }
+static SGLrcLibCopy *bestOf(NSArray<SGLrcLibCopy *> *copies) {
+    SGLrcLibCopy *best = nil;
+    for (SGLrcLibCopy *copy in copies) if (better(copy, best)) best = copy;
     return best;
 }
 
-// The best of the records as a result, on the main queue, where it is called. A record's words count only once
-// its Lyricsfile reads, so the best that says it times words is read first, and one whose file cannot be read is
-// weighed again on its LRC alone, until the best is one with words read or one without. A Lyricsfile is read on
-// another queue: a long one takes a good part of a second to read, and the main queue would stall for all of it.
-static void resultFor(NSArray<NSDictionary *> *records, NSInteger seconds, void (^done)(SGLyricsResult *result)) {
-    NSDictionary *best = bestOf(records, seconds);
-    if (!timesWords(best)) {
-        done(resultFrom(best, nil));
-        return;
-    }
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSMutableArray<NSDictionary *> *left = [records mutableCopy];
-        NSDictionary *top = best;
-        NSArray<SGKaraokeLine *> *worded = nil;
-        while (timesWords(top)) {
-            worded = SGLyricsfileLines(top[@"lyricsfile"]);
-            if (worded) break;
-            SGLog(@"lrclib: record %@ times words in a Lyricsfile this cannot read", top[@"id"]);
-            NSMutableDictionary *onLines = [top mutableCopy];
-            [onLines removeObjectForKey:@"hasWordSync"];
-            left[[left indexOfObjectIdenticalTo:top]] = onLines;
-            top = bestOf(left, seconds);
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{ done(resultFrom(top, worded)); });
-    });
+// Whether the copy has another song's words: two or more copies share a text, more than share this one's, and it is not even
+// near theirs. A copy with a few words or lines of its own is no such one, and its timing is worth having.
+static BOOL isOtherSong(SGLrcLibCopy *copy, NSArray<SGLrcLibCopy *> *copies) {
+    SGLrcLibCopy *most = nil;
+    for (SGLrcLibCopy *each in copies) if (each.agreeing > most.agreeing) most = each;
+    if (most.agreeing < 2 || most.agreeing <= copy.agreeing) return NO;
+    return SGLyricsAreOtherSongs([SGLyricsWordSets setsOf:rowsOf(wordsOf(copy.record))], [SGLyricsWordSets setsOf:rowsOf(wordsOf(most.record))]);
 }
 
+// The best of the records as a result. Off the main queue: a long Lyricsfile takes a good part of a second to read. A record's
+// words count only once its Lyricsfile reads, so the best that says it times words is read first, and one whose file cannot be
+// read is weighed again on its LRC alone, until the best is one with words read or one without.
+static SGLyricsResult *resultOf(NSArray<NSDictionary *> *records, NSInteger seconds) {
+    NSMutableArray<SGLrcLibCopy *> *left = [copiesOf(records, seconds) mutableCopy];
+    NSArray<SGLrcLibCopy *> *all = [left copy];
+    NSArray<SGKaraokeLine *> *worded = nil;
+    SGLrcLibCopy *top;
+    while ((top = bestOf(left))) {
+        if (isOtherSong(top, all)) {
+            SGLog(@"lrclib: record %@ has other words than most copies of the song", top.record[@"id"]);
+            [left removeObject:top];
+            continue;
+        }
+        if (!top.worded || (worded = SGLyricsfileLines(top.record[@"lyricsfile"]))) break;
+        SGLog(@"lrclib: record %@ times words in a Lyricsfile this cannot read", top.record[@"id"]);
+        top.worded = NO;
+    }
+    return resultFrom(top.record, worded);
+}
+
+// Which of two answers to hand on: the finer timed, `first` when they are timed alike or the other has another song's words.
+static SGLyricsResult *finer(SGLyricsResult *first, SGLyricsResult *second) {
+    if (!first || !second) return first ?: second;
+    if (first.texts.count && second.texts.count && SGLyricsAreOtherSongs([SGLyricsWordSets setsOf:first.texts], [SGLyricsWordSets setsOf:second.texts])) return first;
+    if (second.wordTimed != first.wordTimed) return second.wordTimed ? second : first;
+    return second.synced && !first.synced ? second : first;
+}
+
+static NSString *kindOf(SGLyricsResult *result) {
+    return !result ? @"nothing" : result.instrumental ? @"an instrumental"
+         : result.synced ? [NSString stringWithFormat:@"%lu %@ lines", (unsigned long)result.karaokeLines.count, result.wordTimed ? @"word timed" : @"timed"]
+         : [NSString stringWithFormat:@"%lu untimed lines", (unsigned long)result.texts.count];
+}
+
+// The exact lookup gives one copy, which can be timed by line alone while others of the same recording are timed by word. With
+// Prefer word-by-word timing they are searched for then: first by every name at once, which finds copies filed under the album
+// and more, then without the album, which holds back those filed under another one. Counted on 2026-12-25 for four songs, the
+// first search had a word timed copy of each. The search gives 20 copies at most, so neither alone has them all.
 SGLyricsAsk SGLrcLibAsk = ^(SGLyricsQuery *query, void (^done)(SGLyricsResult *result)) {
     if (!query.title.length || !query.artist.length) {
         SGLog(@"lrclib: nothing to search with for %@", query.trackID);
         done(nil);
         return;
     }
-    NSMutableDictionary<NSString *, NSString *> *search = [NSMutableDictionary dictionaryWithDictionary:@{
-        @"track_name": query.title,
-        @"artist_name": query.artist,
-    }];
-    if (query.album.length) search[@"album_name"] = query.album;
+    // The replies are read on the session's queue. The names are set by now and stay; another source can still bring the length,
+    // so each reply is read by one.
+    BOOL words = SGFlag(SGKeyLyricsPreferWordTiming, NO);
+    void (^soFar)(SGLyricsResult *) = query.soFar;
+    NSDictionary<NSString *, NSString *> *names = @{@"track_name": query.title, @"artist_name": query.artist};
+    NSMutableDictionary<NSString *, NSString *> *filed = [names mutableCopy];
+    if (query.album.length) filed[@"album_name"] = query.album;
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *searches = [NSMutableArray arrayWithObject:filed];
+    if (words && query.album.length) {
+        [searches setArray:@[@{@"q": [@[query.title, query.artist, query.album] componentsJoinedByString:@" "]}, names]];
+    }
 
-    void (^bySearch)(void) = ^{
-        SGLyricsGetJSON(SGLyricsURL(kSearch, search), headers(), ^(id found) {
-            resultFor(matching(found, query), query.seconds, ^(SGLyricsResult *result) {
-                SGLog(@"lrclib: search for %@ by %@ gave %@", query.title, query.artist,
-                      !result ? @"nothing" : result.instrumental ? @"an instrumental"
-                      : result.synced ? [NSString stringWithFormat:@"%lu %@ lines", (unsigned long)result.karaokeLines.count, result.wordTimed ? @"word timed" : @"timed"]
-                      : [NSString stringWithFormat:@"%lu untimed lines", (unsigned long)result.texts.count]);
-                done(result);
-            });
+    // Main queue only. `best`: the finest answer so far. `out`: requests on their way.
+    __block SGLyricsResult *best = nil;
+    __block NSUInteger out = 0;
+    __block BOOL over = NO, searching = NO;
+    __block void (^searchNext)(void) = nil;
+    void (^answer)(void) = ^{
+        over = YES;
+        searchNext = nil;   // which holds itself
+        done(best);
+    };
+    void (^search)(void) = ^{
+        searching = YES;
+        out++;
+        NSDictionary<NSString *, NSString *> *by = searches.firstObject;
+        [searches removeObjectAtIndex:0];
+        SGLyricsGetJSONThen(SGLyricsURL(kSearch, by), headers(), ^id(id found) {
+            NSInteger seconds = query.seconds;
+            return resultOf(matching(found, query, seconds), seconds);
+        }, ^(SGLyricsResult *result) {
+            out--;
+            SGLog(@"lrclib: search for %@ gave %@", SGLyricsLogName(query), kindOf(result));
+            if (over) return;
+            best = finer(best, result);
+            if (searches.count && !best.wordTimed && !best.instrumental) searchNext();
+            else if (!out || best) answer();
         });
+    };
+    searchNext = search;
+    void (^begin)(void) = ^{
+        if (!searching && !over) searchNext();
     };
 
     // With no length to match on, the exact lookup would be a guess; the search ranks by itself.
     if (query.seconds <= 0) {
-        bySearch();
+        begin();
         return;
     }
-    NSMutableDictionary<NSString *, NSString *> *exact = [search mutableCopy];
+    NSMutableDictionary<NSString *, NSString *> *exact = [filed mutableCopy];
     exact[@"duration"] = @(query.seconds).stringValue;
-    SGLyricsGetJSON(SGLyricsURL(kGet, exact), headers(), ^(id record) {
-        resultFor([record isKindOfClass:NSDictionary.class] ? @[record] : @[], query.seconds, ^(SGLyricsResult *result) {
-            if (!result) {
-                bySearch();
-                return;
-            }
-            SGLog(@"lrclib: %@ by %@ matched exactly, %@", query.title, query.artist,
-                  result.instrumental ? @"instrumental" : result.wordTimed ? @"word timed" : result.synced ? @"timed" : @"untimed");
-            done(result);
-        });
+    out++;
+    SGLyricsGetJSONThen(SGLyricsURL(kGet, exact), headers(), ^id(id record) {
+        return resultOf([record isKindOfClass:NSDictionary.class] ? @[record] : @[], query.seconds);
+    }, ^(SGLyricsResult *result) {
+        out--;
+        if (over) return;
+        if (result) SGLog(@"lrclib: %@ matched exactly, %@", SGLyricsLogName(query), kindOf(result));
+        best = finer(result, best);
+        if (result.instrumental || best.wordTimed || (result && !words)) {
+            answer();
+            return;
+        }
+        if (result.synced && soFar) soFar(result);
+        if (!searching) begin();
+        else if (!out) answer();
     });
+    // A lookup that hangs holds the search back for as long as the walk waits for a source, and no longer.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLookupHeadStart * NSEC_PER_SEC)), dispatch_get_main_queue(), begin);
+};
+
+// Uploaders dash out swear words in some copies of a song and not in others, and the exact lookup gives one copy. The
+// album is left out: the copies of one album are often one uploader's.
+SGLyricsAsk SGLrcLibCopiesAsk = ^(SGLyricsQuery *query, void (^done)(SGLyricsResult *result)) {
+    SGLyricsGetJSONThen(SGLyricsURL(kSearch, @{@"track_name": query.title, @"artist_name": query.artist}), headers(), ^id(id found) {
+        NSInteger seconds = query.seconds;
+        NSMutableArray<NSDictionary *> *whole = [NSMutableArray array];
+        for (NSDictionary *record in matching(found, query, seconds)) {
+            id plain = record[@"plainLyrics"];
+            if (![plain isKindOfClass:NSString.class] || SGLyricsMaskedWords(rowsOf(plain))) continue;
+            [whole addObject:record];
+        }
+        return resultOf(whole, seconds);
+    }, done);
 };

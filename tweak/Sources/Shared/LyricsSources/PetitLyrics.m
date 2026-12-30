@@ -156,6 +156,7 @@ static void post(NSDictionary<NSString *, NSString *> *fields, id (^read)(NSArra
     form[@"terminalType"] = @"10";
     SGLyricsPostFormThen([NSURL URLWithString:kAPI], form, ^id(NSData *body) {
         NSArray *songs = songsIn(body);
+        if (!songs && body.length) SGLyricsNoteRefusal(@"petitlyrics");   // a search that finds nothing goes through, with no songs
         return songs && read ? read(songs) : songs;
     }, done);
 }
@@ -167,9 +168,8 @@ static BOOL fits(NSDictionary<NSString *, NSString *> *song, SGLyricsQuery *quer
     BOOL timed = ms > 0 && wanted > 0;
     if (timed && labs(ms - wanted) > kLengthSlackMs) return NO;
     NSString *title = song[@"title"] ?: @"", *artist = song[@"artist"] ?: @"";
-    if (SGLyricsSongRank(query.title, query.artist, title, @[artist])) return YES;
-    return timed && SGLyricsOtherScript(artist, SGLyricsLeadArtist(query.artist))
-        && [SGLyricsMatchKey(title) isEqualToString:SGLyricsMatchKey(query.title)];
+    if (!title.length || !artist.length || SGLyricsRecordFit(@[title], @[artist], query.title, query.artist) < SGLyricsFitRead) return NO;
+    return timed || !SGLyricsOtherScript(artist, SGLyricsLeadArtist(query.artist));
 }
 
 static SGLyricsResult *resultFor(NSString *text, NSArray<NSNumber *> *starts) {
@@ -216,14 +216,14 @@ static void findSong(SGLyricsQuery *query, NSString *lead, BOOL withArtist, void
             findSong(query, lead, NO, then);
             return;
         }
-        if (!found) SGLog(@"petitlyrics: none of %lu songs fits %@ by %@", (unsigned long)songs.count, query.title, lead);
+        if (!found) SGLog(@"petitlyrics: none of %lu songs fits %@", (unsigned long)songs.count, SGLyricsLogName(query));
         then(found);
     });
 }
 
 SGLyricsAsk SGPetitLyricsAsk = ^(SGLyricsQuery *query, void (^done)(SGLyricsResult *result)) {
     NSString *lead = SGLyricsLeadArtist(query.artist);
-    if (!SGLyricsMatchKey(query.title).length || !SGLyricsMatchKey(lead).length) {
+    if (!query.title.length || !SGLyricsMatchKey(lead).length) {
         done(nil);
         return;
     }
@@ -234,7 +234,7 @@ SGLyricsAsk SGPetitLyricsAsk = ^(SGLyricsQuery *query, void (^done)(SGLyricsResu
         }
         NSString *lyricsID = found[@"lyricsId"];
         void (^answer)(SGLyricsResult *) = ^(SGLyricsResult *result) {
-            SGLog(@"petitlyrics: %@ by %@ has %lu %@ lines (copy %@)", query.title, lead, (unsigned long)result.karaokeLines.count,
+            SGLog(@"petitlyrics: %@ has %lu %@ lines (copy %@)", SGLyricsLogName(query), (unsigned long)result.karaokeLines.count,
                   result.wordTimed ? @"word timed" : result.synced ? @"line timed" : @"untimed", lyricsID);
             done(result);
         };

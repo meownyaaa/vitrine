@@ -30,7 +30,6 @@ static const NSTimeInterval kBadgeEnter = 0.2, kBadgeExit = 0.15;
 @end
 
 @implementation SGCoverHold {
-    double _before;
     UIVisualEffectView *_badge;
     UILabel *_badgeLabel;
     BOOL _badgeShown;
@@ -45,15 +44,13 @@ static const NSTimeInterval kBadgeEnter = 0.2, kBadgeExit = 0.15;
             self.enabled = YES;   // cancels this hold
             return;
         }
-        _before = SGPlayerSpeed();
-        SGSetPlayerSpeed(kHoldSpeed);
+        SGPlayerHoldSpeed(kHoldSpeed);
         SGPlayFeedback(SGFeedbackGrab);
         [self showBadge:YES on:cover];
-        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"Playing at 2 times speed");
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, SGL(@"Playing at 2 times speed"));
     } else if (self.state == UIGestureRecognizerStateEnded || self.state == UIGestureRecognizerStateCancelled
                || self.state == UIGestureRecognizerStateFailed) {
-        if (_before > 0) SGSetPlayerSpeed(_before);
-        _before = 0;
+        SGPlayerHoldSpeed(0);
         [self showBadge:NO on:cover];
     }
 }
@@ -146,7 +143,7 @@ static void watchHold(UIView *tilt) {
 
 // A single tap on the cover is Spotify's way into the tilt mode, the artwork alone in 3D. That is
 // the half of a double tap that misses, so while the zones are on it would open on the way to every
-// gesture; the tap goes back to Spotify with the switch. Full screen cover hidden keeps it from Spotify too.
+// gesture; the tap goes back to Spotify with the switch. Tap the cover for full screen switched off keeps it from Spotify too.
 %hook _TtC35CreativeWorkCommons_CoverArtTiltKit16CoverArtTiltView
 - (void)handleTap {
     if (SGFlag(SGKeyGestures, NO) || SGHidden(SGKeyHideFullScreenCover)) return;

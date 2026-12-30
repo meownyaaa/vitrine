@@ -28,7 +28,7 @@ static NSString *titleOf(NSString *uri) {
     return [title isKindOfClass:NSString.class] && title.length ? title : nil;
 }
 
-@interface SGImportedLRCFilesPage : SGPage <UIDocumentPickerDelegate>
+@interface SGImportedLRCFilesPage : SGPage <UIDocumentPickerDelegate, SGPlayerStateObserver>
 @end
 
 @implementation SGImportedLRCFilesPage {
@@ -36,6 +36,7 @@ static NSString *titleOf(NSString *uri) {
     UIView *_footer;
     // The song playing when Files opened for Import for current track, nil for Import lyrics…, and its title.
     NSString *_linkTo, *_linkTitle;
+    NSString *_playing;   // the song Import for current track names
 }
 
 - (instancetype)init {
@@ -44,19 +45,31 @@ static NSString *titleOf(NSString *uri) {
     return self;
 }
 
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    _footer = SGNote(@"Import for current track links an .lrc or .ttml file to the song playing, whatever its tags say, "
+static NSString *importInfo(void) {
+    return SGL(@"Import for current track links an .lrc or .ttml file to the song playing, whatever its tags say, "
                       "and its lyrics come before every source's and Spotify's own. "
                       "Import lyrics… keeps a file for any track whose title and artist match its [ti:] and [ar:] tags, "
                       "a TTML file's musicName and artists, or its name as \"Artist - Title\"; a TTML file whose "
                       "spotifyId names a track is that track's. Swipe left on a file to delete it.");
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    _footer = SGNote(@"Import for current track comes before every source. Swipe left on a file to delete it.");
     self.tableView.tableFooterView = _footer;
+    SGAddPlayerStateObserver(self);
+}
+
+- (void)playerStateDidChange:(SPTPlayerState *)state {
+    NSString *uri = playingTrack();
+    if (uri == _playing || [uri isEqualToString:_playing] || !self.viewIfLoaded.window) return;
+    _playing = uri;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
 }
 
 - (void)viewWillLayoutSubviews {
     [super viewWillLayoutSubviews];
-    SGFitNote(self.tableView, _footer, 16, 24);
+    SGFitNote(self.tableView, _footer, 8, 24);
 }
 
 - (void)viewDidLayoutSubviews {
@@ -67,6 +80,7 @@ static NSString *titleOf(NSString *uri) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     _files = SGImportedLRCFiles();
+    _playing = playingTrack();
     [self.tableView reloadData];
 }
 
@@ -98,12 +112,13 @@ static NSString *titleOf(NSString *uri) {
     if (path.section == 1) {
         UITableViewCell *cell = SGDequeueCell(table, @"import");
         if (path.row == SGLRCImportByName) {
-            SGFillCell(cell, SGL(@"Import lyrics…"), SGL(@"Matched by title and artist"), nil, @"square.and.arrow.down");
+            SGFillActionCell(cell, SGL(@"Import lyrics…"), SGL(@"Matched by title and artist"), NO);
+            cell.accessoryView = SGWithInfoText(nil, SGL(@"Imported lyrics"), importInfo());
         } else {
             NSString *uri = playingTrack();
             NSString *title = titleOf(uri) ?: SGL(@"The song playing");
             SGFillCell(cell, SGL(@"Import for current track…"), uri ? title : SGL(@"Start playing a song first"),
-                       uri ? nil : SGGrey(), @"music.note");
+                       uri ? SGAccentMark() : SGGrey(), nil);
         }
         BOOL enabled = path.row == SGLRCImportByName || playingTrack();
         cell.selectionStyle = enabled ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
@@ -143,7 +158,7 @@ static NSString *titleOf(NSString *uri) {
         handler:^(UIContextualAction *action, UIView *view, void (^done)(BOOL)) {
             BOOL deleted = SGDeleteImportedLRC(name);
             if (deleted) [self reloadFiles];
-            else SGShowNotice(self, SGL(@"Could not delete the file"), nil);
+            else SGShowNotice(self, SGL(@"Could Not Delete the File"), SGL(@"Try again, or delete it in the Files app, in Spotify's folder."));
             done(deleted);
         }];
     delete.image = [UIImage systemImageNamed:@"trash"];
@@ -159,19 +174,19 @@ static NSString *titleOf(NSString *uri) {
     NSURL *url = urls.firstObject;
     if (!url) return;
     if (![@[@"lrc", @"ttml"] containsObject:url.pathExtension.lowercaseString]) {
-        SGShowNotice(self, SGL(@"Not a lyrics file"), SGL(@"Pick a file whose name ends in .lrc or .ttml."));
+        SGShowNotice(self, SGL(@"Not a Lyrics File"), SGL(@"Pick a file whose name ends in .lrc or .ttml."));
         return;
     }
     NSError *error = nil;
     NSString *name = SGImportLRC(url, _linkTo, &error);
     if (!name) {
-        SGShowNotice(self, SGL(@"Could not import the file"), SGL(error.localizedDescription));
+        SGShowNotice(self, SGL(@"Could Not Import the File"), SGL(error.localizedDescription));
         return;
     }
     [self reloadFiles];
     if (_linkTo && [SGImportedLyricsLinkFor(_linkTo) isEqualToString:name]) {
-        SGShowNotice(self, SGL(@"Lyrics linked"), _linkTitle ? [NSString stringWithFormat:SGL(@"%@ now gives the lyrics for \"%@\"."), name, _linkTitle]
-                                                             : [NSString stringWithFormat:SGL(@"%@ now gives the lyrics for this song."), name]);
+        SGShowToast(SGL(@"Lyrics linked"), _linkTitle ? [NSString stringWithFormat:SGL(@"%@ now gives the lyrics for \"%@\"."), name, _linkTitle]
+                                                : [NSString stringWithFormat:SGL(@"%@ now gives the lyrics for this song."), name]);
     }
 }
 

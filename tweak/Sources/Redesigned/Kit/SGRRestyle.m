@@ -1,6 +1,7 @@
 #import <objc/message.h>
 #import <CoreText/SFNTLayoutTypes.h>
 #import "Core/SGCore.h"
+#import "Shared/Navigation/TabItems.h"
 #import "SGRRestyle.h"
 #import "SGRTokens.h"
 
@@ -102,7 +103,7 @@ static void logWatch(UIView *view, SEL selector, BOOL kept, BOOL onClass) {
 
 #pragma mark - views
 
-BOOL SGRFilterHitTest(UIView *view, UIView *(^filter)(UIView *hit)) {
+BOOL SGRFilterHitTest(UIView *view, UIView *(^filter)(UIView *hit, CGPoint point)) {
     if (!view) return NO;
     if (filter && !objc_getAssociatedObject(view, &kHitTestFilterKey)) {
         BOOL kept = adopt(view, "SGRHitTest_", ^(Class subclass, Class original) {
@@ -110,8 +111,8 @@ BOOL SGRFilterHitTest(UIView *view, UIView *(^filter)(UIView *hit)) {
             IMP replaced = class_getMethodImplementation(original, selector);
             addOverride(subclass, original, selector, ^UIView *(UIView *self, CGPoint point, UIEvent *event) {
                 UIView *hit = ((UIView *(*)(id, SEL, CGPoint, UIEvent *))replaced)(self, selector, point, event);
-                UIView *(^apply)(UIView *) = objc_getAssociatedObject(self, &kHitTestFilterKey);
-                return apply ? apply(hit) : hit;
+                UIView *(^apply)(UIView *, CGPoint) = objc_getAssociatedObject(self, &kHitTestFilterKey);
+                return apply ? apply(hit, point) : hit;
             });
         });
         if (!kept) return NO;
@@ -351,7 +352,8 @@ UINavigationController *SGRNavigationOf(UIView *view) {
 
 Class SGRSwiftClass(NSString *module, NSString *name) {
     NSString *mangled = [NSString stringWithFormat:@"_TtC%lu%@%lu%@", (unsigned long)module.length, module, (unsigned long)name.length, name];
-    return NSClassFromString(mangled) ?: NSClassFromString([NSString stringWithFormat:@"%@.%@", module, name]);
+    // Once: for a class that is not there the Swift runtime goes through every type of the app, 2 to 3 ms.
+    return NSClassFromString(mangled);
 }
 
 Class SGRPrivateSwiftClass(NSString *module, NSString *suffix) {
@@ -389,6 +391,13 @@ void SGRConceal(UIView *view) {
     if (!view.layer.mask) view.layer.mask = [CALayer layer];
     if (view.userInteractionEnabled) view.userInteractionEnabled = NO;
     view.accessibilityElementsHidden = YES;
+}
+
+void SGRReveal(UIView *view) {
+    view.layer.hidden = NO;
+    view.layer.mask = nil;
+    view.userInteractionEnabled = YES;
+    view.accessibilityElementsHidden = NO;
 }
 
 void SGRFindByIdentifiers(UIView *root, NSArray<NSString *> *identifiers, const void *const cacheKeys[], UIView *__strong found[]) {
@@ -525,6 +534,8 @@ static void clearPaint(UIView *view, UIView *cell, CGFloat wide) {
             fadeRowsAbove(view);
         }
     }
+    // What is narrower holds no paint as wide as the cell. One with no width has not been laid out yet.
+    if (view != cell && !full && view.bounds.size.width > 0) return;
     for (UIView *sub in view.subviews) clearPaint(sub, cell, wide);
 }
 
@@ -533,22 +544,72 @@ void SGRClearCellPaint(UIView *cell) {
     clearPaint(cell, cell, cell.bounds.size.width * kPaintedShare);
 }
 
+static char kHeldKey;   // the frame a cell's content was put at
+
 BOOL SGRHoldContent(UICollectionViewCell *cell, CGRect frame) {
     UIView *content = cell.contentView;
     if (content.autoresizingMask & UIViewAutoresizingFlexibleHeight) content.autoresizingMask &= ~UIViewAutoresizingFlexibleHeight;
-    if (CGRectEqualToRect(content.frame, frame)) return NO;
-    content.frame = frame;
-    return YES;
+    BOOL moves = !CGRectEqualToRect(content.frame, frame);
+    if (moves) content.frame = frame;
+    if (!SGRContentHeld(cell)) objc_setAssociatedObject(cell, &kHeldKey, [NSValue valueWithCGRect:content.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return moves;
+}
+
+BOOL SGRContentHeld(UICollectionViewCell *cell) {
+    NSValue *held = objc_getAssociatedObject(cell, &kHeldKey);
+    return held && CGRectEqualToRect(cell.contentView.frame, held.CGRectValue);
 }
 
 void SGRReleaseContent(UICollectionViewCell *cell) {
+    objc_setAssociatedObject(cell, &kHeldKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     cell.contentView.autoresizingMask |= UIViewAutoresizingFlexibleHeight;
     cell.contentView.frame = cell.bounds;
 }
 
+BOOL SGRRightToLeft(UIView *view) {
+    return view.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+}
+
+// The row pins its one content view to its edges with four constraints of its own (9.1.90 and 9.2.10, read off a row in
+// the simulator).
+static char kEdgesKey;
+static const CGFloat kSpotifyRowPadding = 8;
+
+UIView *SGRListRowIn(UIView *cell) {
+    static char kListRowKey;
+    return SGFindRemembered(cell, &kListRowKey, ^BOOL(UIView *v) { return SGClassEndsWith(v.class, @"Encore7ListRow"); });
+}
+
+BOOL SGRRowPadded(UIView *row) {
+    return objc_getAssociatedObject(row, &kEdgesKey) != nil;
+}
+
+BOOL SGRSetRowPadding(UIView *row, CGFloat padding) {
+    if (UIContentSizeCategoryIsAccessibilityCategory(row.traitCollection.preferredContentSizeCategory)) padding = kSpotifyRowPadding;
+    NSArray<NSLayoutConstraint *> *edges = objc_getAssociatedObject(row, &kEdgesKey);
+    if (edges.count != 2 || !edges[0].active || !edges[1].active) {
+        edges = [row.constraints filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSLayoutConstraint *c, NSDictionary *bindings) {
+            return c.firstAttribute == c.secondAttribute && c.relation == NSLayoutRelationEqual && c.constant != 0 && (c.firstItem == row || c.secondItem == row)
+                && (c.firstAttribute == NSLayoutAttributeTop || c.firstAttribute == NSLayoutAttributeBottom);
+        }]];
+        if (edges.count != 2) return NO;
+        objc_setAssociatedObject(row, &kEdgesKey, edges, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [row invalidateIntrinsicContentSize];
+    }
+    BOOL changed = NO;
+    for (NSLayoutConstraint *edge in edges) {
+        CGFloat constant = copysign(padding, edge.constant);
+        if (edge.constant == constant) continue;
+        edge.constant = constant;
+        changed = YES;
+    }
+    return changed;
+}
+
 // The way a tap on Spotify's own button would fire it: the first control under it, through the actions
 // it registered, and through accessibility for an Encore control that reads its touches from a gesture
-// recognizer instead -- which is every one of Spotify's own Swift controls.
+// recognizer instead -- which is every one of Spotify's own Swift controls. A plain view with a tap on it (the artist's
+// AI Persona badge) does not answer accessibility, so its recognizer is fired.
 void SGRActivate(UIView *source) {
     if (!source) return;
     UIControl *control = (UIControl *)SGFirstView(source, ^BOOL(UIView *v) {
@@ -563,7 +624,8 @@ void SGRActivate(UIView *source) {
         [logged addObject:name];
         SGLog(@"redesign kit: %@ fired through accessibility", name);
     }
-    [target accessibilityActivate];
+    // Only a plain view, which does nothing when activated: a control that acted and answered NO would act twice.
+    if (![target accessibilityActivate] && [target class] == UIView.class) fireTapRecognizers(target);
 }
 
 BOOL SGRFire(UIControl *control) {

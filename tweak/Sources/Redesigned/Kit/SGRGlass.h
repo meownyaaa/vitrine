@@ -27,14 +27,18 @@ UIView *SGRGlassCapsuleInside(UIView *control, const void *key, CGSize size, BOO
 // songs row's plus), whose corners it takes.
 UIView *SGRGlassRoundedInside(UIView *control, const void *key, CGSize size, CGFloat radius);
 // Controls side by side on one glass capsule, as iOS 26 groups a bar's buttons, instead of a circle each: the capsule is
-// `height` tall, runs from the first control's leading edge to the last one's trailing edge with `pad` beyond each, and
+// `height` tall, runs from the first control's left edge to the last one's right edge with `left` and `right` beyond them, and
 // sits in `host` (their common superview) behind all of them, under `key`. Controls with no size are left out; with
 // none it is hidden. Safe to call on every pass.
-UIView *SGRGlassGroupPill(UIView *host, NSArray<UIView *> *controls, const void *key, CGFloat height, CGFloat pad);
+UIView *SGRGlassGroupPill(UIView *host, NSArray<UIView *> *controls, const void *key, CGFloat height, CGFloat left, CGFloat right);
 // The same material and menu transition for a caller that lays out its own holder.
 UIView *SGRGlassGroupPillInside(UIView *holder, NSArray<UIView *> *controls, const void *key, CGSize size);
 BOOL SGRGlassGroupMenuOpen(UIView *control);
 void SGRGlassGroupMenuTransition(UIView *source, BOOL opening, id<UIContextMenuInteractionAnimating> animator, BOOL animated);
+// The answer to _contextMenuInteraction:styleForMenuWithConfiguration:, UIKit's own hook, which UIButton answers for its menus:
+// without it a held view's menu takes the system's appearance and not `view`'s, light on a phone in light mode. `style` is
+// what UIKit's own class answers, nil where it has none.
+id SGRMenuStyle(id style, UIView *view);
 
 // The views from `view` up stop clipping, through the first one `isLast` answers YES for (to the window when it never
 // does): a capsule wider than its control, or the legacy glass's press, which grows past it, would be cut off.
@@ -102,7 +106,7 @@ UIView *SGRGlassSheetChrome(UIView *content);
 // Queue only: continuous compensation for the detent dimming transition.
 UIView *SGRGlassQueueSheetChrome(UIView *content);
 // The pane of the sheet `navigation` is presented in (its view's superview): a card at least 300pt wide with a gap
-// above it, never as tall as the screen. Nil for a navigation controller that is not in such a sheet.
+// above it, never as tall as the window. Nil for a navigation controller that is not in such a sheet, or not in a window.
 UIView *SGRSheetPaneOfNavigation(UINavigationController *navigation);
 // The pane of Navigation's sheet `view` stands in (id=sheet-view), `view` itself included; nil outside one.
 UIView *SGRSheetPaneOf(UIView *view);

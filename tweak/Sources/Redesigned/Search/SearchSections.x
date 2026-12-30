@@ -94,9 +94,13 @@ static void restoreHeadingTransform(UIView *view) {
     if (applied) objc_setAssociatedObject(view, &kHeadingAppliedTransformKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+// Any Browse list counts, as for the cards, not only the one measured last: with two of them the titles of the
+// other one lay on its cards.
 static void shiftHeading(UIView *view) {
-    CGFloat gap = (SGHidden(SGRKeyBottomSearch) && sg_list && view.superview == sg_list &&
-                   [sg_list.accessibilityIdentifier isEqualToString:SGRSearchListIdentifier]) ? browseShift() : 0;
+    UIView *list = view.superview;
+    BOOL browse = SGHidden(SGRKeyBottomSearch) && [list.accessibilityIdentifier isEqualToString:SGRSearchListIdentifier];
+    if (browse && list != sg_list && browseShift() > 0) logOnce(@"section titles moved in a list that is not the one measured last");
+    CGFloat gap = browse ? browseShift() : 0;
     if (gap == 0) {
         restoreHeadingTransform(view);
         return;
@@ -115,7 +119,7 @@ static void shiftHeading(UIView *view) {
 }
 
 static void shiftVisibleItems(UICollectionView *list) {
-    Class headingClass = SGHidden(SGRKeyBottomSearch) ? NSClassFromString(@"_TtC12Element_List21SupplementaryItemView") : Nil;
+    Class headingClass = NSClassFromString(@"_TtC12Element_List21SupplementaryItemView");
     for (UIView *sub in list.subviews) {
         if ([sub isKindOfClass:UICollectionViewCell.class] && isBrowseCell(((UICollectionViewCell *)sub).contentView)) {
             shift((UICollectionViewCell *)sub);
@@ -128,9 +132,7 @@ static void shiftVisibleItems(UICollectionView *list) {
 static void collapse(UICollectionViewCell *cell, CGFloat natural) {
     UIView *content = cell.contentView;
     objc_setAssociatedObject(cell, &kCollapsedKey, @(natural), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (content.autoresizingMask & UIViewAutoresizingFlexibleHeight) content.autoresizingMask &= ~UIViewAutoresizingFlexibleHeight;
-    CGRect frame = CGRectMake(0, 0, cell.bounds.size.width, natural);
-    if (!CGRectEqualToRect(content.frame, frame)) content.frame = frame;
+    SGRHoldContent(cell, CGRectMake(0, 0, cell.bounds.size.width, natural));
     if (!content.hidden) content.hidden = YES;
     if (!cell.clipsToBounds) cell.clipsToBounds = YES;
     cell.accessibilityElementsHidden = YES;
@@ -139,8 +141,7 @@ static void collapse(UICollectionViewCell *cell, CGFloat natural) {
 static void expand(UICollectionViewCell *cell) {
     UIView *content = cell.contentView;
     objc_setAssociatedObject(cell, &kCollapsedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    content.autoresizingMask |= UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    content.frame = cell.bounds;
+    SGRReleaseContent(cell);
     content.hidden = NO;
     cell.clipsToBounds = NO;
     cell.accessibilityElementsHidden = NO;
@@ -245,9 +246,9 @@ static void measureSoon(void) {
 
 // The cell's own passes may size the content to the cell again, and a cell laid out before the gap was known takes it here.
 - (void)layoutSubviews {
-    %orig;
     UICollectionViewCell *cell = (UICollectionViewCell *)self;
     NSNumber *natural = objc_getAssociatedObject(cell, &kCollapsedKey);
+    if (!natural || !SGRContentHeld(cell)) %orig;
     if (natural) collapse(cell, natural.doubleValue);
     if (browseShift() > 0 && isBrowseCell(cell.contentView)) shift(cell);
 }
@@ -258,33 +259,29 @@ static void measureSoon(void) {
 }
 %end
 
-%group SGRLegacyBrowseHeadings
+// Hooked with the setting off too: the field moves to the tab bar and back while Spotify runs. shiftHeading asks for it.
 %hook _TtC12Element_List21SupplementaryItemView
 - (void)applyLayoutAttributes:(UICollectionViewLayoutAttributes *)attributes {
-    if (SGHidden(SGRKeyBottomSearch)) restoreHeadingTransform((UIView *)self);
+    restoreHeadingTransform((UIView *)self);
     %orig;
-    if (SGHidden(SGRKeyBottomSearch)) shiftHeading((UIView *)self);
+    shiftHeading((UIView *)self);
 }
 - (void)layoutSubviews {
     %orig;
-    if (SGHidden(SGRKeyBottomSearch)) shiftHeading((UIView *)self);
+    shiftHeading((UIView *)self);
 }
 - (void)didMoveToSuperview {
     %orig;
-    if (SGHidden(SGRKeyBottomSearch)) shiftHeading((UIView *)self);
+    shiftHeading((UIView *)self);
 }
 - (void)prepareForReuse {
-    if (SGHidden(SGRKeyBottomSearch)) restoreHeadingTransform((UIView *)self);
+    restoreHeadingTransform((UIView *)self);
     %orig;
 }
-%end
 %end
 
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
-    SGRequireClasses(@[@"_TtC12Element_List18CollectionViewCell"]);
-    if (SGHidden(SGRKeyBottomSearch) && NSClassFromString(@"_TtC12Element_List21SupplementaryItemView")) {
-        %init(SGRLegacyBrowseHeadings);
-    }
+    SGRequireClasses(@[@"_TtC12Element_List18CollectionViewCell", @"_TtC12Element_List21SupplementaryItemView"]);
 }

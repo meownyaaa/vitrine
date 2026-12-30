@@ -115,7 +115,7 @@ static void pushEvent(const SGMusicEvent *event, void *context) {
     unsigned tail = atomic_load_explicit(&sg_tail, memory_order_relaxed);
     if (head - tail >= kRingSize) return;
     sg_ring[head & (kRingSize - 1)] = *event;
-    atomic_store_explicit(&sg_head, head + 1, memory_order_relaxed);
+    atomic_store_explicit(&sg_head, head + 1, memory_order_release);   // the event before the head that shows it
 }
 
 static inline float sampleAt(const void *data, UInt32 index, UInt32 bytes, BOOL isFloat, UInt32 fraction) {
@@ -320,7 +320,7 @@ static BOOL startEngine(void) {
         // Spotify's own session rather than a new one, and haptics only, so nothing touches its audio.
         sg_engine = [[CHHapticEngine alloc] initWithAudioSession:AVAudioSession.sharedInstance error:&error];
         if (!sg_engine) {
-            SGLog(@"music haptics: no haptic engine: %@", error);
+            SGLog(@"music haptics: no haptic engine: %@", SGErrorCode(error));
             return NO;
         }
         sg_engine.playsHapticsOnly = YES;
@@ -341,7 +341,7 @@ static BOOL startEngine(void) {
     if (![sg_engine startAndReturnError:&error]) {
         retryAt = now + kStartRetryAfter;
         static int logged;
-        if (logged++ < 3) SGLog(@"music haptics: the engine did not start: %@", error);
+        if (logged++ < 3) SGLog(@"music haptics: the engine did not start: %@", SGErrorCode(error));
         return NO;
     }
     sg_engineRunning = YES;
@@ -391,7 +391,7 @@ static void playTap(const SGMusicEvent *event) {
     id<CHHapticPatternPlayer> player = pattern ? [sg_engine createPlayerWithPattern:pattern error:&error] : nil;
     if (!player || ![player startAtTime:at error:&error]) {
         static int logged;
-        if (logged++ < 3) SGLog(@"music haptics: a tap did not play: %@", error);
+        if (logged++ < 3) SGLog(@"music haptics: a tap did not play: %@", SGErrorCode(error));
         handleEngineStopped(error);
         return;
     }
@@ -418,7 +418,7 @@ static void playPreview(BOOL rumbles) {
     CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&error];
     id<CHHapticPatternPlayer> player = pattern ? [sg_engine createPlayerWithPattern:pattern error:&error] : nil;
     if (!player || ![player startAtTime:CHHapticTimeImmediate error:&error]) {
-        SGLog(@"music haptics: the preview did not play: %@", error);
+        SGLog(@"music haptics: the preview did not play: %@", SGErrorCode(error));
         handleEngineStopped(error);
     }
 }
@@ -453,7 +453,7 @@ static void playLevel(const SGMusicEvent *event) {
         sg_rumble.loopEnabled = YES;
         if (!sg_rumble) {
             static int logged;
-            if (logged++ < 3) SGLog(@"music haptics: no rumble: %@", error);
+            if (logged++ < 3) SGLog(@"music haptics: no rumble: %@", SGErrorCode(error));
             handleEngineStopped(error);
             return;
         }
@@ -466,7 +466,7 @@ static void playLevel(const SGMusicEvent *event) {
         [sg_rumble sendParameters:controls atTime:CHHapticTimeImmediate error:nil];
         if (![sg_rumble startAtTime:at error:&error]) {
             static int logged;
-            if (logged++ < 3) SGLog(@"music haptics: the rumble did not start: %@", error);
+            if (logged++ < 3) SGLog(@"music haptics: the rumble did not start: %@", SGErrorCode(error));
             handleEngineStopped(error);
             sg_rumble = nil;
             return;
@@ -691,7 +691,10 @@ void SGMusicHapticsSetSystemCovers(BOOL covers) {
     if (atomic_exchange(&sg_systemCovers, covers) == covers || !sg_wake) return;
     if (SGMusicHapticsOn()) SGLog(@"music haptics: %@", covers ? @"iOS's own covers this song, standing down" : @"iOS's own does not play this song, playing along");
     updateListening();
+    [NSNotificationCenter.defaultCenter postNotificationName:SGSystemMusicHapticsChangedNotification object:nil];
 }
+
+BOOL SGMusicHapticsSystemCovers(void) { return atomic_load(&sg_systemCovers); }
 
 static void readSettings(void) {
     storeDouble(&sg_strengthBits, SGHapticsStrength(SGKeyMusicStrength));

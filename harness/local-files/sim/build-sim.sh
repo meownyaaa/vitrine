@@ -14,7 +14,7 @@ rm -rf "$OUT/gen" "$OUT/EditInfoHarness.app"; mkdir -p "$OUT/gen" "$OUT/EditInfo
 SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
 xcrun -sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator -fobjc-arc -g -O0 -Wall \
     -I"$SRC" -I"$SRC/Shared/LocalFiles" -isysroot "$SDK" -Wno-deprecated-declarations \
-    "$HERE/main.m" "$HERE/../../scene.m" "$OUT/gen/EditInfoMenu.m" "$SRC/Shared/LocalFiles/LocalFiles.m" "$SRC/Core/SGLog.m" \
+    "$HERE/main.m" "$HERE/../../scene.m" "$OUT/gen/EditInfoMenu.m" "$SRC/Shared/LocalFiles/LocalFiles.m" "$SRC/Core/SGLog.m" "$SRC/Core/SGMenuFooter.m" "$SRC/Core/SGViewTree.m" \
     -framework UIKit -framework QuartzCore -framework CoreGraphics -framework UniformTypeIdentifiers -framework Foundation \
     -o "$OUT/EditInfoHarness.app/EditInfoHarness"
 cat > "$OUT/EditInfoHarness.app/Info.plist" <<'PLIST'
@@ -44,9 +44,14 @@ echo "built $OUT/EditInfoHarness.app"
 UDID=$1
 xcrun simctl install "$UDID" "$OUT/EditInfoHarness.app"
 [ "$2" = large ] && xcrun simctl ui "$UDID" content_size accessibility-extra-extra-extra-large
-xcrun simctl launch --console-pty "$UDID" com.vitrine.editinfoharness $2 2>&1 | tr -ud '\r' | while IFS= read -r line; do
+xcrun simctl launch --console-pty "$UDID" com.vitrine.editinfoharness $2 2>&1 | tr -ud '\r' | {
+done=
+while IFS= read -r line; do
     echo "$line"
+    case "$line" in *"[harness] PASS: 0 failed"*) done=1 ;; esac
     case "$line" in *"[harness] SHOT "*) xcrun simctl io "$UDID" screenshot "$OUT/shots/${line##*SHOT }.png" >/dev/null 2>&1 & ;; esac
 done
+[ -n "$done" ]
+} && code=0 || code=1
 [ "$2" = large ] && xcrun simctl ui "$UDID" content_size large
-exit 0
+exit $code

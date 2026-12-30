@@ -29,13 +29,15 @@ def function(name):
 skip = function('skipToNextDJSegment')
 poll = function('pollNextSegmentSkip')
 assert 'SGDJQueueBeginPick()' in skip and 'SGPlayerSetDJTransitionMuted(YES)' in skip
+# The mute ends by itself after 12 s, and a skip can take 22 s.
+assert 'if (!sNextSegmentRemote) SGPlayerSetDJTransitionMuted(YES);' in poll
 assert 'skipForward(anchor)' in poll and 'skipForward(next)' in poll
 assert 'sNextSegmentPhysicalAdvances >= 2' in poll and 'skipForward(nil)' in poll
 assert 'if (isCoreQueued(next)) return;' in poll
 assert 'jumpWithCompletion:' not in skip + poll
 assert 'signal:parameters:' not in skip + poll
 assert 'SGInt(SGKeyDJQueueSetMode, SGDJQueueSetModeSkip)' in queue
-assert 'SGChoiceRow(@"Next DJ Set action"' in settings
+assert 'SGPickRow(@"Next DJ Set action"' in settings
 assert 'SGDJQueueSetModeSkip)' in settings
 assert 'SGSwitchRow(@"DJ queue"' in settings
 assert 'SGSwitchRow(@"Next DJ Set button"' in settings
@@ -59,7 +61,7 @@ for symbol, implementation in (('SGDJNativeDrawNextSet', native), ('SGRDJQueueDr
     assert re.search(pattern, header, re.M), f'missing {symbol} declaration'
     assert re.search(pattern, implementation, re.M), f'missing {symbol} implementation'
     assert re.search(r'\b' + re.escape(symbol) + r'\s*\(', queue), f'missing {symbol} call'
-assert 'button.accessibilityLabel = @"Next DJ Set"' in native and 'button.accessibilityLabel = @"Next DJ Set"' in redesigned
+assert 'button.accessibilityLabel = SGL(@"Next DJ Set")' in native and 'button.accessibilityLabel = SGL(@"Next DJ Set")' in redesigned
 # The adjacent QueueHeader Edit is a flat 10%-white capsule in this screen.
 # Different UIButtonConfiguration glass material changes the visual weight.
 assert 'glassButtonConfiguration' not in redesigned and 'glassButtonConfiguration' not in native

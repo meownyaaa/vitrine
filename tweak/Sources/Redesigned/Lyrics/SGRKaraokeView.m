@@ -9,19 +9,21 @@
 // lit, nothing following the clock.
 #import <NaturalLanguage/NaturalLanguage.h>
 #import "Core/SGCore.h"
+#import "Core/SGLanguage.h"
 #import "SGRKaraokeView.h"
 #import "LyricsText.h"
 #import "LyricsLook.h"
 #import "MeaningSheet.h"
+#import "LyricsShare.h"
 #import "SGRSingButton.h"
 #import "Shared/Sing/Sing.h"
+#import "Shared/LyricsPiP/LyricsPiP.h"
 #import "Shared/LyricsSources/LyricsSources.h"
 #import "Shared/LyricsTranslation/LyricsTranslation.h"
 #import "Settings/SGPage.h"
 #import "Settings/SGPageStyle.h"
 #import "Shared/Player/PlayerEvents.h"
 #import "Shared/Player/PlayerState.h"
-#import "Shared/Player/SpeedPitch.h"
 #import "Shared/Haptics/Haptics.h"
 #import "Redesigned/Kit/SGRBridges.h"
 #import "Redesigned/Kit/SGRGlass.h"
@@ -38,13 +40,21 @@ static const CGFloat kUnderlineDrop = 1, kUnderlineWidth = 2, kUnderlineAlpha = 
 // wraps onto a second line rather than run under the buttons beside it, and a tap this far around it
 // opens the pages it links to.
 static const CGFloat kCreditSize = 12, kCreditGap = 12, kCreditSlop = 8;
-// The button for the pronunciation and the translation, in the bottom leading corner as Apple Music
+// The button for the pronunciation, the translation and sharing, in the bottom leading corner as Apple Music
 // has it, and the gap between it and the credit beside it. The translate glyph is half again as wide as the
 // mic's across from it, so it is drawn smaller to weigh the same: 14 pt is about the mic's 17 pt in area.
-static const CGFloat kExtrasSide = 44, kExtrasBottom = 12, kExtrasGlyph = 14;
+static const CGFloat kExtrasSide = 44, kExtrasBottom = 12, kExtrasGlyph = 14, kShareGlyph = 17;
 static char kExtrasGlassKey;
 static const NSTimeInterval kRestyleFade = 0.3;   // the lines crossfading to a new style
-static const NSTimeInterval kReducedMove = 0.45;   // the stack moving on under Reduce Motion, unstaggered and undamped
+// The lines' move to the next one: a spring with next to no bounce (mass 1), each line below the sung one this much later than
+// the one above it, up to a limit, so the last ones do not trail behind the song.
+static const CGFloat kMoveStiffness = 100, kMoveDamping = 18;
+static const NSTimeInterval kMoveStagger = 0.05, kMoveStaggerMost = 0.3;
+// The lines fade out over this much at the top at the most: the line before the sung one is right under it.
+static const CGFloat kTopFade = 36;
+static const NSTimeInterval kEarlierIn = 0.2;   // the earlier lines coming back as the page is scrolled by hand
+static const NSTimeInterval kReducedFade = 0.25;   // the stack moving on under Reduce Motion: a crossfade to its new place
+static const CGFloat kLargestGrown = 48;           // a line's size at the largest text sizes, where the slider asks for less
 static const NSTimeInterval kBrowseHold = 3;   // after scrolling by hand, how long until it follows the song again
 static const double kClockSnapMs = 250, kClockPull = 0.08;
 // After a tap seeks to a line, the clock holds at it until the player reports a position this near it,
@@ -65,7 +75,7 @@ static const NSInteger kCueLeadMs = 600, kCueTailMs = 400;
 // A position that has not moved for this long is a paused player, not two frames between readings.
 static const CFTimeInterval kStillFor = 0.1;
 // How long after the last thing set moving the page's link drops its rate: past the longest placement
-// (0.3 s of delay and a 0.7 s spring) and a sung line's 0.9 s sink.
+// (0.3 s of delay and a 0.9 s spring) and a sung line's 0.9 s sink.
 static const CFTimeInterval kCalmAfter = 1.5;
 // While the song plays, the link is woken this long before what is sung changes, in seconds on the screen: past
 // the 0.25 s a poll can take to come round, with time left for the clock to ease back in before the change.
@@ -79,17 +89,35 @@ static const NSUInteger kLinesPerFrame = 4;
 
 #pragma mark - a line's meaning
 
+// The artist's quote beside a line. A tap on it is the page's (lineTapped:); VoiceOver presses it here.
+@interface SGRMeaningBubble : UIImageView
+@property (nonatomic, copy) void (^activate)(void);
+@end
+
+@implementation SGRMeaningBubble
+- (BOOL)accessibilityActivate {
+    if (!self.activate) return NO;
+    self.activate();
+    return YES;
+}
+@end
+
 // The mark of a line Genius explains on the line's view (Shared/Lyrics/KaraokeLines.h), which knows nothing of
 // Genius: a bubble after it, or a dotted underline, kept on the view.
 @interface SGKaraokeLineView (SGRMeaning)
 - (void)markMeaning:(NSArray<SGLyricsMeaning *> *)meanings;
 // Where the bubble can be tapped, in the line's own space; CGRectNull without one.
 @property (nonatomic, readonly) CGRect bubbleTarget;
+@property (nonatomic, readonly) SGRMeaningBubble *meaningBubble;
 @end
 
 static char kBubbleKey, kUnderlineKey;
 
 @implementation SGKaraokeLineView (SGRMeaning)
+
+- (SGRMeaningBubble *)meaningBubble {
+    return objc_getAssociatedObject(self, &kBubbleKey);
+}
 
 - (CGRect)bubbleTarget {
     UIView *bubble = objc_getAssociatedObject(self, &kBubbleKey);
@@ -97,12 +125,6 @@ static char kBubbleKey, kUnderlineKey;
 }
 
 - (void)markMeaning:(NSArray<SGLyricsMeaning *> *)meanings {
-    NSString *text = SGKaraokeLineText(self.line);
-    self.accessibilityCustomActions = meanings.count ? @[[[UIAccessibilityCustomAction alloc]
-        initWithName:@"Show Meaning" actionHandler:^BOOL(UIAccessibilityCustomAction *action) {
-            SGRShowMeanings(text, meanings);
-            return YES;
-        }]] : nil;
     [(UIView *)objc_getAssociatedObject(self, &kBubbleKey) removeFromSuperview];
     [(CALayer *)objc_getAssociatedObject(self, &kUnderlineKey) removeFromSuperlayer];
     objc_setAssociatedObject(self, &kBubbleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -125,7 +147,7 @@ static char kBubbleKey, kUnderlineKey;
         UIImage *glyph = [UIImage systemImageNamed:@"quote.opening" withConfiguration:
                           [UIImageSymbolConfiguration configurationWithPointSize:kBubbleGlyph weight:UIImageSymbolWeightBold]];
         if (before) glyph = glyph.imageWithHorizontallyFlippedOrientation;
-        UIImageView *bubble = [[UIImageView alloc] initWithImage:glyph];
+        SGRMeaningBubble *bubble = [[SGRMeaningBubble alloc] initWithImage:glyph];
         bubble.contentMode = UIViewContentModeCenter;
         bubble.tintColor = UIColor.blackColor;
         bubble.backgroundColor = UIColor.whiteColor;
@@ -133,7 +155,8 @@ static char kBubbleKey, kUnderlineKey;
         bubble.alpha = kBubbleAlpha;
         bubble.frame = CGRectMake(x, last.center.y - kBubbleSide / 2, kBubbleSide, kBubbleSide);
         bubble.isAccessibilityElement = YES;
-        bubble.accessibilityLabel = @"Meaning from the artist";
+        bubble.accessibilityLabel = SGL(@"Meaning from the artist");
+        bubble.accessibilityTraits = UIAccessibilityTraitButton;
         [self addSubview:bubble];
         objc_setAssociatedObject(self, &kBubbleKey, bubble, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
@@ -185,6 +208,23 @@ typedef struct {
     NSInteger start, end, line;
 } SGRKaraokeBreak;
 
+// A line with words to translate, copy or share: not an empty one, nor a ♪ holding a break.
+static BOOL hasWords(SGKaraokeLine *line) {
+    for (SGKaraokeWord *word in line.words) {
+        if ([word.text rangeOfCharacterFromSet:NSCharacterSet.letterCharacterSet].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+// The lines' move. Under Reduce Motion there is none (-dissolve).
+static void moveLines(NSTimeInterval delay, void (^place)(void), void (^done)(void)) {
+    UISpringTimingParameters *spring = [[UISpringTimingParameters alloc] initWithMass:1 stiffness:kMoveStiffness damping:kMoveDamping initialVelocity:CGVectorMake(0, 0)];
+    UIViewPropertyAnimator *move = [[UIViewPropertyAnimator alloc] initWithDuration:0 timingParameters:spring];   // the spring's own length
+    [move addAnimations:place];
+    if (done) [move addCompletion:^(UIViewAnimatingPosition at) { done(); }];
+    [move startAnimationAfterDelay:delay];
+}
+
 @interface SGRCreditLabel : UILabel
 @property (nonatomic, copy) BOOL (^activate)(void);
 @end
@@ -192,20 +232,23 @@ typedef struct {
 - (BOOL)accessibilityActivate { return self.activate ? self.activate() : NO; }
 @end
 
-@interface SGRKaraokeView () <UIScrollViewDelegate, SGPlayerStateObserver>
+@interface SGRKaraokeView () <UIScrollViewDelegate, SGPlayerStateObserver, UIContextMenuInteractionDelegate>
 @end
 
 @implementation SGRKaraokeView {
     UIScrollView *_scroll;
     BOOL _browsing;
+    BOOL _homing;           // the page springing back from there, over the lines before the sung one
     // The anchor and the open break as they were when the page was taken by hand, which the stack keeps to
-    // until it follows the song again (topOfLine:).
+    // until it follows the song again (topOfLine:). Only setAnchor: moves the first meanwhile.
     CGFloat _browseAnchor;
     NSInteger _browseBreak;
     CADisplayLink *_link;
+    NSString *_linkState;        // what the log last said of the link (tellLink:)
     NSTimer *_poll;              // looking a few times a second while the link is paused, nothing on the page moving
     CFTimeInterval _stirredAt;   // when something last set the page moving
     NSString *_track;
+    CFTimeInterval _trackAt;   // when it became the one shown
     NSArray<SGKaraokeLine *> *_lines;
     // The song is placed from its lines' heights alone; views exist for the lines in and near sight.
     NSArray<NSNumber *> *_tops;   // where each line starts in the stack
@@ -243,11 +286,17 @@ typedef struct {
     BOOL _untranslated;   // whether a line with words has no translation, which a translator can fill in
     SGTranslationSource *_saved;   // who made the song's saved translation and when, nil with none saved
     NSString *_savedLanguage;      // the language of that saved file: the setting can change while the lyrics are open
-    BOOL _foreign;        // whether the song is in a language other than the one translations are asked in
+    BOOL _foreign;        // whether the song is in a language other than the one translations are asked in, as last read
+    NSArray<SGKaraokeLine *> *_foreignLines;   // the lines and the language _foreign was last asked for (readLanguage)
+    NSString *_foreignLanguage;
+    BOOL _awaitsLanguage; // no answer in that language yet, so the button waits rather than turn from one thing into another
     NSArray<SGKaraokeLine *> *_passedOver;   // lines kept for the song that changed nothing here, not looked at again
+    NSArray<SGKaraokeLine *> *_waiting;      // better ones that go up once the page is no longer held (isHeld)
+    NSArray<SGKaraokeLine *> *_coming;       // the ones being measured to go up, as long as _build is still _comingBuild
+    NSUInteger _comingBuild;
     UIView *_extrasBox;   // the Kit's glass and _extras over it, which holds none, so its alpha can fade
     UIButton *_extras;
-    NSArray<SGKaraokeLine *> *_translating;   // the lines a translator is translating, nil while it is not
+    BOOL _announces;         // posting that a translation is saved, which it shows already
     SGRSingButton *_sing;   // across from _extras
     CGFloat _builtWidth, _placedHeight;
     BOOL _showing;
@@ -264,11 +313,13 @@ typedef struct {
     CFTimeInterval _seekAt;   // when, 0 while no seek is waiting
     BOOL _sweepsEstimates;   // the Lyrics page's "Simulate word-by-word timing", read once like the credit
     BOOL _plain;             // the song has no timing at all: every line lit, nothing follows the clock
+    BOOL _covered;   // by the landscape player, as it was last told
     NSArray<SGKaraokeLine *> *_sample;   // the preview's lines, nil for the player's
     NSInteger _sampleLength;
     CFTimeInterval _sampleEpoch;
     NSDictionary<NSNumber *, NSArray<SGLyricsMeaning *> *> *_meanings;   // Genius's, by line
     NSUInteger _meaningsAsked;
+    __weak SGKaraokeLineView *_menuLine;   // the line the menu was last asked for
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -316,19 +367,22 @@ typedef struct {
     [self addSubview:_sing];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(singButtonChanged) name:SGSingButtonDidChangeNotification object:nil];
     [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped:)]];
-    [self addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)]];
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    [self addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(playerTransitionChanged:) name:SGPlayerTransitionNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(playerTransitionChanged:) name:SGPlayerTransitionEndedNotification object:nil];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(restyle) name:SGRLyricsTextDidChangeNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(restyle) name:SGLyricsDisplayDidChangeNotification object:nil];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(translationsChanged) name:SGLyricsTranslationsDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(translationsChanged:) name:SGLyricsTranslationsDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(offerExtras) name:kTranslatingChanged object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sourceChosen:) name:SGLyricsSourceChosenNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(lookChanged) name:SGRLyricsLookDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(voiceOverChanged) name:UIAccessibilityVoiceOverStatusDidChangeNotification object:nil];
     // A locked phone leaves the card in its window, so the link has to be put down by the app going
-    // away rather than by the view going: see scheduleLink.
+    // away rather than by the view going: see scheduleLink. Not as it stops being active, when UIKit still calls it
+    // active and the page can still be seen.
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scheduleLink) name:UIApplicationDidBecomeActiveNotification object:nil];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scheduleLink) name:UIApplicationWillResignActiveNotification object:nil];
-    // Nor is it seen under the landscape lyrics' window, which has a card of its own.
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scheduleLink) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    // Nor is it seen under the landscape player's window, which has a card of its own.
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(coverChanged) name:SGRCoveringWindowDidChangeNotification object:nil];
     return self;
 }
@@ -346,6 +400,9 @@ typedef struct {
 
 - (void)creditStyleChanged {
     dispatch_async(dispatch_get_main_queue(), ^{
+        CGFloat before = self->_fontSize;
+        [self takeLook];
+        if (self->_fontSize != before) [self lookChanged];
         [self refreshCreditStyle];
         [self setNeedsLayout];
     });
@@ -375,7 +432,10 @@ typedef struct {
 // and the wave every held word's, so a change is the song measured again in it and crossfaded over.
 - (void)takeLook {
     SGRLyricsLook look = SGRLyricsLookNow();
-    _fontSize = look.size;
+    // The slider's size, larger with a text size over the usual one.
+    CGFloat usual = [UIFont preferredFontForTextStyle:UIFontTextStyleLargeTitle compatibleWithTraitCollection:[UITraitCollection traitCollectionWithPreferredContentSizeCategory:UIContentSizeCategoryLarge]].pointSize;
+    CGFloat grown = look.size * SGRFont(UIFontTextStyleLargeTitle, UIFontWeightBold, UIContentSizeCategoryAccessibilityMedium).pointSize / usual;
+    _fontSize = MAX(look.size, MIN(kLargestGrown, round(grown)));
     _lineGap = look.spacing;
     _blurPerLine = SGKaraokeBlurPerLine * look.blur;
     _maxBlur = SGKaraokeMaxBlur * look.blur;
@@ -417,14 +477,20 @@ typedef struct {
     }
     for (SGKaraokeLineView *view in _shown.allValues) {
         CGRect target = view.bubbleTarget;
-        if (CGRectIsNull(target) || !CGRectContainsPoint(target, [_scroll convertPoint:inScroll toView:view])) continue;
+        if (!view.alpha || CGRectIsNull(target) || !CGRectContainsPoint(target, [_scroll convertPoint:inScroll toView:view])) continue;
         *explains = YES;
         return view;
     }
     if (_plain) return nil;   // a line with no time has nowhere to seek to
     if (_seeksAbove > 0 && (point.y > _seeksAbove || point.y < _seeksBelow)) return nil;   // the host's, where its controls were
+    return [self lineAt:inScroll];
+}
+
+// The line at a point of the scroll view's.
+- (SGKaraokeLineView *)lineAt:(CGPoint)point {
     for (SGKaraokeLineView *view in _shown.allValues) {
-        if (CGRectContainsPoint(CGRectInset(view.frame, -_margin, -_lineGap / 2), inScroll)) return view;
+        // Not an earlier line that has left (placeLine:at:animated:).
+        if (view.alpha > 0 && CGRectContainsPoint(CGRectInset(view.frame, -_margin, -_lineGap / 2), point)) return view;
     }
     return nil;
 }
@@ -448,22 +514,108 @@ typedef struct {
 - (void)seekToLine:(SGKaraokeLine *)line {
     // The line shows Delay later than the song, so its sound is that much past its start.
     NSInteger delay = SGKaraokeDelayMs();
-    SGLog(@"lyrics: tapped the line at %ld-%ld ms, the clock at %.0f ms, %ld ms of delay", (long)line.start, (long)line.end, _clock, (long)delay);
+    SGLog(@"lyrics: tapped the line at %ld-%ld ms, the clock at %.0f ms, read %.1f s ago with the link %@, %ld ms of delay", (long)line.start, (long)line.end,
+          _clock, MAX(0, CACurrentMediaTime() - _clockTime), _link ? @"up" : @"down", (long)delay);
     SGKaraokeSeek(line.start + delay);
     SGPlayFeedback(SGFeedbackSkip);
     [self glideTo:line.start];
 }
 
-- (void)held:(UILongPressGestureRecognizer *)hold {
-    [self stir];
-    if (hold.state != UIGestureRecognizerStateBegan || !_meanings.count) return;
-    if (_sing.userInteractionEnabled && [_sing pointInside:[hold locationInView:_sing] withEvent:nil]) return;
-    CGPoint point = [hold locationInView:_scroll];
-    for (SGKaraokeLineView *view in _shown.allValues) {
-        if (!CGRectContainsPoint(CGRectInset(view.frame, -_margin, -_lineGap / 2), point)) continue;
-        [self explainLine:view];
-        return;
+#pragma mark - a line's menu
+
+// What can be done with a line, for its menu and for VoiceOver.
+- (NSArray<UIAction *> *)actionsFor:(SGKaraokeLineView *)view {
+    SGKaraokeLine *line = view.line;
+    if (!hasWords(line)) return @[];
+    __weak SGRKaraokeView *weakSelf = self;
+    __weak SGKaraokeLineView *weakView = view;
+    NSMutableArray<UIAction *> *actions = [NSMutableArray array];
+    [actions addObject:[UIAction actionWithTitle:SGL(@"Copy") image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *action) {
+        SGRKaraokeView *page = weakSelf;
+        if (page) UIPasteboard.generalPasteboard.string = SGRLyricsCopyText(line, page->_style.translation != nil);
+    }]];
+    [actions addObject:[UIAction actionWithTitle:SGL(@"Share Lyrics") image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil
+                                         handler:^(UIAction *action) { [weakSelf shareFrom:line]; }]];
+    if (_meanings[[_shown allKeysForObject:view].firstObject ?: @-1].count) {
+        [actions addObject:[UIAction actionWithTitle:SGL(@"Show Meaning") image:[UIImage systemImageNamed:@"quote.bubble"] identifier:nil
+                                             handler:^(UIAction *action) { [weakSelf explainLine:weakView]; }]];
     }
+    return actions;
+}
+
+// The line's mark, and its menu's actions for VoiceOver.
+- (void)dressLine:(SGKaraokeLineView *)view at:(NSNumber *)index {
+    [view markMeaning:_meanings[index]];
+    __weak SGRKaraokeView *page = self;
+    __weak SGKaraokeLineView *marked = view;
+    view.meaningBubble.activate = ^{ [page explainLine:marked]; };
+    NSMutableArray<UIAccessibilityCustomAction *> *spoken = [NSMutableArray array];
+    for (UIAction *action in [self actionsFor:view]) {
+        [spoken addObject:[[UIAccessibilityCustomAction alloc] initWithName:action.title image:action.image actionHandler:^BOOL(UIAccessibilityCustomAction *custom) {
+            [action performWithSender:nil target:nil];
+            return YES;
+        }]];
+    }
+    view.accessibilityCustomActions = spoken;
+}
+
+- (UIContextMenuConfiguration *)contextMenuInteraction:(UIContextMenuInteraction *)interaction configurationForMenuAtLocation:(CGPoint)location {
+    // The mic has a hold of its own, and the corner button a menu.
+    if (_extrasBox && !_extrasBox.hidden && CGRectContainsPoint(_extrasBox.frame, location)) return nil;
+    if (_sing.userInteractionEnabled && [_sing pointInside:[self convertPoint:location toView:_sing] withEvent:nil]) return nil;
+    SGKaraokeLineView *view = [self lineAt:[self convertPoint:location toView:_scroll]];
+    NSArray<UIAction *> *actions = view ? [self actionsFor:view] : nil;
+    if (!actions.count) return nil;
+    _menuLine = view;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+                                                    actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) { return [UIMenu menuWithChildren:actions]; }];
+}
+
+- (id)_contextMenuInteraction:(UIContextMenuInteraction *)interaction styleForMenuWithConfiguration:(UIContextMenuConfiguration *)configuration {
+    return SGRMenuStyle(nil, self);
+}
+
+// The line alone lifts, with nothing behind its words.
+- (UITargetedPreview *)menuPreview {
+    SGKaraokeLineView *view = _menuLine;
+    if (!view.window) return nil;
+    UIPreviewParameters *parameters = [UIPreviewParameters new];
+    parameters.backgroundColor = UIColor.clearColor;
+    // The middle is named: the line's own center is on the edge its text is aligned to (placeLine:at:animated:).
+    CGPoint middle = CGPointMake(CGRectGetMidX(view.frame), CGRectGetMidY(view.frame));
+    return [[UITargetedPreview alloc] initWithView:view parameters:parameters target:[[UIPreviewTarget alloc] initWithContainer:_scroll center:middle]];
+}
+
+- (UITargetedPreview *)contextMenuInteraction:(UIContextMenuInteraction *)interaction configuration:(UIContextMenuConfiguration *)configuration
+        highlightPreviewForItemWithIdentifier:(id<NSCopying>)identifier {
+    return [self menuPreview];
+}
+
+- (UITargetedPreview *)contextMenuInteraction:(UIContextMenuInteraction *)interaction configuration:(UIContextMenuConfiguration *)configuration
+        dismissalPreviewForItemWithIdentifier:(id<NSCopying>)identifier {
+    return [self menuPreview];
+}
+
+// The song would carry the line off from under its menu, so the page stands still as it does for a finger.
+- (void)contextMenuInteraction:(UIContextMenuInteraction *)interaction willDisplayMenuForConfiguration:(UIContextMenuConfiguration *)configuration
+                      animator:(id<UIContextMenuInteractionAnimating>)animator {
+    [self standStill];
+}
+
+- (void)contextMenuInteraction:(UIContextMenuInteraction *)interaction willEndForConfiguration:(UIContextMenuConfiguration *)configuration
+                      animator:(id<UIContextMenuInteractionAnimating>)animator {
+    [self followSongSoon];
+}
+
+// The picker, with `line` chosen; none is when it is nil or has no words.
+- (void)shareFrom:(SGKaraokeLine *)line {
+    NSMutableArray<SGKaraokeLine *> *lines = [NSMutableArray array];
+    for (SGKaraokeLine *each in _lines) if (hasWords(each)) [lines addObject:each];
+    SGRShareLyrics(lines, line, _track);
+}
+
+- (void)shareSung {
+    [self shareFrom:_focus >= 0 && _focus < (NSInteger)_lines.count ? _lines[_focus] : nil];
 }
 
 - (void)explainLine:(SGKaraokeLineView *)view {
@@ -485,7 +637,7 @@ typedef struct {
         SGRKaraokeView *page = weakSelf;
         if (!page || asked != page->_meaningsAsked || lines != page->_lines) return;
         page->_meanings = byLine;
-        for (NSNumber *key in page->_shown) [page->_shown[key] markMeaning:byLine[key]];
+        for (NSNumber *key in page->_shown) [page dressLine:page->_shown[key] at:key];
     });
 }
 
@@ -493,16 +645,27 @@ typedef struct {
 
 // Lines are placed for a content offset of 0, so following the song means scrolling back to 0.
 // While the user browses, placement stands still and every line is sharp.
-- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+- (void)standStill {
     [self stir];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(followSong) object:nil];
     if (!_browsing) {
-        _browseAnchor = self.bounds.size.height * SGKaraokeAnchor;
+        _browseAnchor = [self restingAnchor];
         _browseBreak = _openBreak;
     }
     _browsing = YES;
-    if (self.browsingBegan) self.browsingBegan([scrollView.panGestureRecognizer translationInView:scrollView].y < 0);
     for (SGKaraokeLineView *view in _shown.allValues) view.blur = 0;
+    [UIView animateWithDuration:kEarlierIn delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{ for (SGKaraokeLineView *view in self->_shown.allValues) view.alpha = 1; } completion:nil];
+}
+
+// Plain text has no song to follow back to: it stays where it was scrolled to, as a page of text does.
+- (void)followSongSoon {
+    if (!_plain) [self performSelector:@selector(followSong) withObject:nil afterDelay:kBrowseHold];
+}
+
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    [self standStill];
+    if (self.browsingBegan) self.browsingBegan([scrollView.panGestureRecognizer translationInView:scrollView].y < 0);
 }
 
 // In the caller's animation: the glass dematerializes by its effect and the glyph fades by its alpha, the
@@ -523,22 +686,42 @@ typedef struct {
     [self showLinesInSight];
 }
 
-// Plain text has no song to follow back to: it stays where it was scrolled to, as a page of text does.
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
-    if (!decelerate && !_plain) [self performSelector:@selector(followSong) withObject:nil afterDelay:kBrowseHold];
+    if (!decelerate) [self followSongSoon];
 }
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
-    if (!_plain) [self performSelector:@selector(followSong) withObject:nil afterDelay:kBrowseHold];
+    [self followSongSoon];
+}
+
+// Under Reduce Motion the lines go to their places at once, and what is seen crossfades there.
+- (void)dissolve {
+    CATransition *fade = [CATransition animation];
+    fade.type = kCATransitionFade;
+    fade.duration = kReducedFade;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [_scroll.layer addAnimation:fade forKey:@"dissolve"];
+}
+
+// Back to the sung line. The lines before it stay in sight until the page has passed over them.
+- (void)scrollHome {
+    if (SGRReduceMotion()) {
+        [self dissolve];
+        _scroll.contentOffset = CGPointZero;
+        return;
+    }
+    _homing = YES;
+    moveLines(0, ^{ self->_scroll.contentOffset = CGPointZero; }, ^{
+        self->_homing = NO;
+        [self placeLinesAnimated:YES];
+    });
 }
 
 - (void)followSong {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(followSong) object:nil];
     if (!_browsing) return;
     _browsing = NO;
-    [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0
-                        options:UIViewAnimationOptionAllowUserInteraction
-                     animations:^{ self->_scroll.contentOffset = CGPointZero; } completion:nil];
+    [self scrollHome];
     [self placeLinesAnimated:YES];
 }
 
@@ -552,9 +735,7 @@ typedef struct {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(followSong) object:nil];
     if (_browsing) {
         _browsing = NO;
-        [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0
-                            options:UIViewAnimationOptionAllowUserInteraction
-                         animations:^{ self->_scroll.contentOffset = CGPointZero; } completion:nil];
+        [self scrollHome];
     }
     if (!_tops) return;
     NSUInteger arrangement = _arrangement;
@@ -569,10 +750,20 @@ typedef struct {
         // The scroll goes back with the browsing: lines are placed for an offset of 0, and one left from a page
         // scrolled and closed before followSong drew every line off the anchor, none of them lit.
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(followSong) object:nil];
+        BOOL browsed = _browsing;
         _browsing = NO;
         _scroll.contentOffset = CGPointZero;
+        // The stack stood still while browsing: put back on the song, which a paused one would never do.
+        if (browsed) [self placeLinesAnimated:NO];
     }
+    _covered = SGRCoveredByWindow(self);
+    [self tellPiP];
     [self scheduleLink];
+}
+
+// The lyrics the Picture in Picture window stands in for are the card that is seen, the landscape player's or this one.
+- (void)tellPiP {
+    if (self.window && !_sample && !SGRCoveredByWindow(self)) SGLyricsPiPWatch(self);
 }
 
 // The player opens and closes in animations that run at 120 Hz, and while a display link asked
@@ -592,19 +783,39 @@ typedef struct {
     _poll = nil;
     [_link invalidate];
     _link = nil;
-    if (!self.window) return;
     NSTimeInterval wait = SGPlayerTransitionEnds() - CACurrentMediaTime();
-    if (wait <= 0) [self startLink];
-    else [self performSelector:@selector(startLink) withObject:nil afterDelay:wait + kTransitionSlack inModes:@[NSRunLoopCommonModes]];
+    if (!self.window || wait <= 0) {
+        [self startLink];
+        return;
+    }
+    [self tellLink:@"waits: the player moves"];
+    [self performSelector:@selector(startLink) withObject:nil afterDelay:wait + kTransitionSlack inModes:@[NSRunLoopCommonModes]];
+}
+
+// A page whose link stays down stands still for good, so the log says why it is down, once for each change.
+- (void)tellLink:(NSString *)state {
+    if (_sample || [state isEqualToString:_linkState]) return;
+    _linkState = state;
+    SGLog(@"lyrics: the page's clock %@ (in %@)", state, self.window ? NSStringFromClass(self.window.class) : @"no window");
 }
 
 - (void)startLink {
-    if (!self.window || _link || SGRCoveredByWindow(self) || (_pausesWhenPlayerClosed && !SGPlayerIsOpen())) return;
-    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    NSString *refused = !self.window ? @"stops: no window"
+                      : _link ? @"is there already"
+                      : SGRCoveredByWindow(self) ? @"stops: the landscape player covers it"
+                      : _pausesWhenPlayerClosed && !SGPlayerIsOpen() ? @"stops: the player is closed"
+                      : UIApplication.sharedApplication.applicationState != UIApplicationStateActive ? @"stops: the app is not active" : nil;
+    [self tellLink:refused ?: @"runs"];
+    if (refused) return;
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
     _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
     _stirredAt = CACurrentMediaTime();
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    // Core Animation drops the dots' timeline with the window and in the background: set it again.
+    if (_dots.superview) {
+        _dotsLine = -1;
+        [self placeBreak];
+    }
 }
 
 // The frame being drawn, or now while the link is paused.
@@ -647,15 +858,24 @@ typedef struct {
     NSInteger ms = _sample ? [self positionMs]
                            : (NSInteger)((state.isPaused ? state.positionAsOfTimestamp : state.position) * 1000) - SGKaraokeDelayMs();
     if (ms == _reported) return;
-    double expected = _reported + (CACurrentMediaTime() - _clockTime) * 1000 * (_sample ? 1 : SGPlayerSpeed());
+    double expected = _reported + (CACurrentMediaTime() - _clockTime) * 1000 * self.songSpeed;
     if ((!_sample && state.isPaused) || fabs(ms - expected) > kClockSnapMs) [self stir];
 }
 
 
 // Only a card whose cover changed restarts: one running in front, the landscape card among them, keeps its link.
 - (void)coverChanged {
+    // Not the landscape card, which is told as well while its window goes.
+    BOOL uncovered = _covered && !SGRCoveredByWindow(self);
+    _covered = SGRCoveredByWindow(self);
+    if (uncovered) [self tellPiP];
     if (SGRCoveredByWindow(self) == (_link == nil)) return;
     [self scheduleLink];
+}
+
+// It reads the earlier lines that have left as well (placeLine:at:animated:).
+- (void)voiceOverChanged {
+    [self placeLinesAnimated:NO];
 }
 
 - (void)playerTransitionChanged:(NSNotification *)note {
@@ -693,9 +913,23 @@ typedef struct {
         // here, inside whatever animation resized the page, so the sung line rides along with it rather than
         // springing to the new anchor at the next line, and the band the height opens is filled in.
         _sightOffset = -CGFLOAT_MAX;
-        [self placeLinesAnimated:NO];
+        if (_browsing) [self placeShownLinesAnimated:NO];
+        else [self placeLinesAnimated:NO];
     }
     _placedHeight = self.bounds.size.height;
+}
+
+- (CGFloat)restingAnchor {
+    return _anchor > 0 ? _anchor : SGKaraokeAnchorIn(self.bounds.size.height);
+}
+
+// Lines scrolled by hand move with the anchor too, so they stay under the finger as the view grows around them.
+- (void)setAnchor:(CGFloat)anchor {
+    if (anchor == _anchor) return;
+    if (_browsing) _browseAnchor += anchor - [self restingAnchor];
+    _anchor = anchor;
+    _placedHeight = -1;
+    [self setNeedsLayout];
 }
 
 // The lines fade out above the bottom row (the mic and the extras button) and stay clear under
@@ -708,7 +942,7 @@ typedef struct {
         if ([view isKindOfClass:UIView.class] && !view.hidden && view.superview) floor = MIN(floor, CGRectGetMinY(view.frame) - 8);
     }
     CGFloat clear = MAX(0, MIN(1, (height - floor) / height));
-    NSArray *locations = @[@0, @(SGKaraokeEdgeFade), @(MAX(SGKaraokeEdgeFade, 1 - clear - SGKaraokeEdgeFade)), @(1 - clear), @1];
+    NSArray *locations = @[@0, @(MIN(SGKaraokeEdgeFade, kTopFade / height)), @(MAX(SGKaraokeEdgeFade, 1 - clear - SGKaraokeEdgeFade)), @(1 - clear), @1];
     if ([_fade.locations isEqualToArray:locations]) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -737,14 +971,6 @@ typedef struct {
     _dots = nil;
 }
 
-// A line with words to translate: not an empty one, nor a ♪ holding a break.
-static BOOL hasWords(SGKaraokeLine *line) {
-    for (SGKaraokeWord *word in line.words) {
-        if ([word.text rangeOfCharacterFromSet:NSCharacterSet.letterCharacterSet].location != NSNotFound) return YES;
-    }
-    return NO;
-}
-
 // A way to translate a song: the lines, the track and the language in, one translation per line out, or a
 // message to show. Main queue.
 typedef void (^SGRTranslated)(NSArray<NSString *> *translations, NSString *error);
@@ -758,9 +984,43 @@ static NSArray<NSString *> *textsOf(NSArray<SGKaraokeLine *> *lines) {
     return texts;
 }
 
+// The songs a translator is translating, for every page: the player's two ways up have one each, and neither asks again for
+// what the other asked. Main thread.
+static NSNotificationName const kTranslatingChanged = @"Vitrine.LyricsTranslatingChanged";
+static NSMutableSet<NSString *> *sg_translating;
+
+static BOOL isTranslating(NSString *track) {
+    return track && [sg_translating containsObject:track];
+}
+
+static void setTranslating(NSString *track, BOOL translating) {
+    if (!sg_translating) sg_translating = [NSMutableSet set];
+    if (translating) [sg_translating addObject:track];
+    else [sg_translating removeObject:track];
+    [NSNotificationCenter.defaultCenter postNotificationName:kTranslatingChanged object:nil];
+}
+
 static BOOL anyUntranslated(NSArray<SGKaraokeLine *> *lines) {
     for (SGKaraokeLine *line in lines) if (!line.translation.length && hasWords(line)) return YES;
     return NO;
+}
+
+// Whether these are the same lines, one for one by their words, with finer timing.
+static BOOL timedFiner(NSArray<SGKaraokeLine *> *lines, NSArray<SGKaraokeLine *> *than) {
+    if (lines.count != than.count || SGKaraokeLinesTiming(lines) >= SGKaraokeLinesTiming(than)) return NO;
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        if (![SGKaraokeLineText(lines[i]) isEqualToString:SGKaraokeLineText(than[i])]) return NO;
+    }
+    return YES;
+}
+
+// Whether these say the same at the same times, whoever they are from.
+static BOOL sameLines(NSArray<SGKaraokeLine *> *lines, NSArray<SGKaraokeLine *> *as) {
+    if (lines.count != as.count || SGKaraokeLinesTiming(lines) != SGKaraokeLinesTiming(as)) return NO;
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        if (lines[i].start != as[i].start || ![SGKaraokeLineText(lines[i]) isEqualToString:SGKaraokeLineText(as[i])]) return NO;
+    }
+    return YES;
 }
 
 // Whether a run of a line is swept word by word, as KaraokeLines.m's wholeFrom has it, rather than lit whole.
@@ -782,7 +1042,6 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     _plain = SGKaraokeLinesTiming(_lines) == SGKaraokeTimingNone;
     _savedLanguage = SGLyricsTranslationTarget();
     _saved = _sample ? nil : SGLyricsSyncSavedTranslation(_track, _savedLanguage, _lines);
-    _foreign = SGKaraokeInAnotherLanguage(_lines, _savedLanguage);
     NSInteger sungTo = 0;   // the top of the song counts as where the singing before the first line ends
     for (NSUInteger i = 0; i < count; i++) {
         SGKaraokeLine *line = _lines[i];
@@ -801,14 +1060,41 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
         if (line.backing.words.count) {
             // A row with no times of its own comes and goes with its line.
             BOOL timed = line.backing.end > line.backing.start;
-            _cues[i] = (SGRKaraokeSpan){(timed ? line.backing.start : line.start) - kCueLeadMs, (timed ? line.backing.end : _spans[i].end) + kCueTailMs};
+            _cues[i] = (SGRKaraokeSpan){.start = (timed ? line.backing.start : line.start) - kCueLeadMs, .end = (timed ? line.backing.end : _spans[i].end) + kCueTailMs};
         }
         _hasSpoken = _hasSpoken || line.pronunciation || line.backing.pronunciation;
         _hasTranslation = _hasTranslation || line.translation.length;
         _untranslated = _untranslated || (!line.translation.length && hasWords(line));
     }
+    [self readLanguage];
     [self offerExtras];
     [self askMeanings];
+}
+
+// Whether the song is in another language, for offerExtras: a recognizer reads every line, so off the main thread
+// (it reads only the lines' words, which never change once made), and only when the answer decides the offer. The
+// same lines are not read again, and the last answer stands while lines that came in for the song are read.
+- (void)readLanguage {
+    if (_sample || !_untranslated || SGHidden(SGKeyLyricsTranslateEverySong)) return;
+    NSArray<SGKaraokeLine *> *lines = _lines;
+    NSString *language = _savedLanguage;
+    BOOL sameLanguage = [language isEqualToString:_foreignLanguage];
+    if (lines == _foreignLines && sameLanguage) return;
+    if (!sameLanguage) {
+        _foreign = NO;
+        _awaitsLanguage = YES;
+    }
+    _foreignLines = lines;
+    _foreignLanguage = language;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL foreign = SGKaraokeInAnotherLanguage(lines, language);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (lines != self->_foreignLines || language != self->_foreignLanguage) return;
+            self->_foreign = foreign;
+            self->_awaitsLanguage = NO;
+            [self offerExtras];
+        });
+    });
 }
 
 // Measures the song for the width and, once that is in, places it; Spotify's own lines stay in view
@@ -816,24 +1102,28 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
 - (void)rebuild {
     [self dropLineViews];
     _browsing = NO;
-    _scroll.contentOffset = CGPointZero;
+    // A finger still dragging is let go of, and the animated: call stops a list still rolling, which contentOffset alone does
+    // not: the offset would move on, and followSong puts back only a page that is browsed.
+    _scroll.panGestureRecognizer.enabled = NO;
+    _scroll.panGestureRecognizer.enabled = YES;
+    [_scroll setContentOffset:CGPointZero animated:NO];
     _builtWidth = self.bounds.size.width;
     if (_builtWidth <= 2 * _margin) return;
     _font = [UIFont systemFontOfSize:_fontSize weight:UIFontWeightBold];
     _style = [self styleNow];
-    [self measure:_style then:^(NSArray<NSNumber *> *tops, NSArray<NSNumber *> *rooms) {
+    [self measure:_lines in:_style then:^(NSArray<NSNumber *> *tops, NSArray<NSNumber *> *rooms) {
         [self takeTops:tops rooms:rooms];
         [self placeLinesAnimated:NO];
     }];
 }
 
-// Measures the song in the style, and finds its rhymes, off the main thread, then hands the answer over.
-- (void)measure:(SGKaraokeStyle *)style then:(void (^)(NSArray<NSNumber *> *tops, NSArray<NSNumber *> *rooms))done {
-    NSArray<SGKaraokeLine *> *lines = _lines;
+// Measures the lines in the style, and finds their rhymes and their kanji's readings, off the main thread, then hands the answer over.
+- (void)measure:(NSArray<SGKaraokeLine *> *)lines in:(SGKaraokeStyle *)style then:(void (^)(NSArray<NSNumber *> *tops, NSArray<NSNumber *> *rooms))done {
     CGFloat width = _builtWidth - 2 * _margin, gap = _lineGap;
     NSUInteger build = _build;
-    BOOL rhyming = SGFlag(SGKeyLyricsRhymes, NO);
+    BOOL rhyming = SGFlag(SGKeyLyricsRhymes, NO), furigana = SGFlag(SGKeyLyricsFurigana, NO);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        if (furigana) style.readings = SGLyricsFurigana(lines);   // before the measuring: a row under readings is taller
         NSArray<NSNumber *> *rooms;
         NSArray<NSNumber *> *tops = SGKaraokeLineTops(lines, width, style, gap, &rooms);
         if (rhyming) style.rhymes = SGLyricsRhymes(lines);
@@ -848,13 +1138,17 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
 
 // What a line shows besides its words: what the song has, of what the lyrics menu has switched on.
 - (SGKaraokeStyle *)styleNow {
+    return [self styleFor:_lines spoken:_hasSpoken translated:_hasTranslation];
+}
+
+- (SGKaraokeStyle *)styleFor:(NSArray<SGKaraokeLine *> *)lines spoken:(BOOL)spoken translated:(BOOL)translated {
     BOOL romanised = SGFlag(SGKeyLyricsRomanised, NO);
     BOOL replace = romanised && SGFlag(SGKeyLyricsRomanisedReplace, NO);
     SGKaraokeStyle *style = [[SGKaraokeStyle alloc] initWithSize:_fontSize order:SGRLyricsTextOrder()
-                                                     pronunciation:!replace && _hasSpoken && SGFlag(SGRKeyLyricsPronunciation, NO)
-                                                       translation:_hasTranslation && SGFlag(SGRKeyLyricsTranslation, NO)
+                                                     pronunciation:!replace && spoken && SGFlag(SGRKeyLyricsPronunciation, NO)
+                                                       translation:translated && SGFlag(SGRKeyLyricsTranslation, NO)
                                                          romanised:romanised && !replace];
-    style.japanese = romanised && SGLyricsLooksJapanese(_lines);
+    style.japanese = romanised && SGLyricsLooksJapanese(lines);
     style.romanisedReplace = replace;
     style.backingOnCue = !_plain && SGFlag(SGRKeyLyricsBackingOnCue, NO);   // untimed lyrics have no cue to come in on
     return style;
@@ -868,9 +1162,59 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     if (!_lines || !_tops || _builtWidth <= 0) return;   // the next build picks the style up
     SGKaraokeStyle *style = [self styleNow];
     _build++;
-    [self measure:style then:^(NSArray<NSNumber *> *tops, NSArray<NSNumber *> *rooms) {
+    [self measure:_lines in:style then:^(NSArray<NSNumber *> *tops, NSArray<NSNumber *> *rooms) {
         [self showStyle:style tops:tops rooms:rooms];
     }];
+}
+
+// Better lines of the song, with other words, line breaks or times than the ones up. They are measured while those stay, and
+// then crossfade over them with the line being sung at the anchor, where the other one was.
+- (void)replaceWith:(NSArray<SGKaraokeLine *> *)lines {
+    SGLyricsSyncSavedTranslation(_track, SGLyricsTranslationTarget(), lines);   // measured with it, as timeLines has it later
+    BOOL spoken = NO, translated = NO;
+    for (SGKaraokeLine *line in lines) {
+        spoken = spoken || line.pronunciation || line.backing.pronunciation;
+        translated = translated || line.translation.length;
+    }
+    SGKaraokeStyle *style = [self styleFor:lines spoken:spoken translated:translated];
+    _coming = lines;
+    _comingBuild = ++_build;
+    [self measure:lines in:style then:^(NSArray<NSNumber *> *tops, NSArray<NSNumber *> *rooms) {
+        self->_coming = nil;
+        // Taken by hand since, being translated, or other lines are kept: the next tick looks again.
+        if ([self isHeld] || isTranslating(self->_track) || [self linesFor:self->_track] != lines) return;
+        [self crossfade];
+        self->_lines = lines;
+        [self timeLines];
+        [self forgetSung];
+        self->_dotsLine = -1;
+        self->_style = style;
+        [self takeTops:tops rooms:rooms];
+        self->_focus = -10;   // far from any line, so the first arrangement places and does not move
+        [self creditTo:SGLyricsCreditFor(self->_track)];
+        [self arrangeAt:[self clockMs] glide:NO];
+        [self showLinesInSight];
+        for (SGKaraokeLineView *view in self->_shown.allValues) [view.layer removeAnimationForKey:@"blur"];
+        // A translation was saved for them while they were measured without it.
+        if (self->_hasTranslation != translated) [self restyle];
+    }];
+}
+
+// Whether the user has the page: a finger on it or a list still rolling, scrolled away from the song, on its way back, or a
+// line just tapped. Lines are not changed under it for others with better timing.
+- (BOOL)isHeld {
+    return _browsing || _homing || _seekAt || _scroll.isTracking || _scroll.isDecelerating;
+}
+
+// What is seen of the lines fades into what they are set to next. Their views go.
+- (void)crossfade {
+    CATransition *fade = [CATransition animation];
+    fade.type = kCATransitionFade;
+    fade.duration = kRestyleFade;
+    [_scroll.layer addAnimation:fade forKey:@"restyle"];
+    for (UIView *view in _shown.allValues) [view removeFromSuperview];
+    [_shown removeAllObjects];
+    _sightArrangement = NSUIntegerMax;
 }
 
 // SGKaraokeLineTops' answer: the lines' tops, and the stack's end apart from them.
@@ -882,15 +1226,9 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
 }
 
 - (void)showStyle:(SGKaraokeStyle *)style tops:(NSArray<NSNumber *> *)tops rooms:(NSArray<NSNumber *> *)rooms {
-    CATransition *fade = [CATransition animation];
-    fade.type = kCATransitionFade;
-    fade.duration = kRestyleFade;
-    [_scroll.layer addAnimation:fade forKey:@"restyle"];
-    for (UIView *view in _shown.allValues) [view removeFromSuperview];
-    [_shown removeAllObjects];
+    [self crossfade];
     _style = style;
     [self takeTops:tops rooms:rooms];
-    _sightArrangement = NSUIntegerMax;
     [self placeLinesAnimated:NO];
     [self showLinesInSight];   // placing stands still while the page is scrolled by hand; the views do not
     // The new views come in as the old ones were: the lines being sung lit, and every blur where it
@@ -899,8 +1237,8 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     for (SGKaraokeLineView *view in _shown.allValues) [view.layer removeAnimationForKey:@"blur"];
 }
 
-// The button shows only for a song with a pronunciation or a translation to show, and its menu only
-// what the song has: a switch for each, reading what tapping it will do.
+// The button's menu has only what the song has: a switch for the pronunciation and for the translation, reading what
+// tapping it will do, the translators, and Share Lyrics. With sharing alone the button is a share button.
 - (void)offerExtras {
     NSString *language = SGLyricsTranslationTarget();
     // A translator is offered only for a song in another language than the one it would translate into,
@@ -910,8 +1248,7 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     BOOL intelligence = wanted && SGFlag(SGKeyLyricsAppleIntelligence, YES) && [SGOnDeviceTranslation appleIntelligenceAvailable:language];
     BOOL ai = wanted && SGAITranslatorReady();
     BOOL translatable = ai || onDevice || intelligence;
-    BOOL offered = _lines && !_sample && (_hasSpoken || _hasTranslation || translatable);
-    if (!offered) {
+    if (!_lines || _sample) {
         _extrasBox.hidden = YES;
         [self setNeedsLayout];
         return;
@@ -922,37 +1259,40 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
         _extrasBox = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kExtrasSide, kExtrasSide)];
         _extrasBox.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
         UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
-        config.image = [UIImage systemImageNamed:@"translate"];
-        config.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:kExtrasGlyph weight:UIImageSymbolWeightSemibold];
         config.baseForegroundColor = UIColor.whiteColor;
         _extras = [UIButton buttonWithConfiguration:config primaryAction:nil];
         _extras.frame = _extrasBox.bounds;
         _extras.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        _extras.showsMenuAsPrimaryAction = YES;
         _extras.preferredMenuElementOrder = UIContextMenuConfigurationElementOrderFixed;
-        _extras.accessibilityLabel = @"Pronunciation and translation";
+        [_extras addTarget:self action:@selector(shareSung) forControlEvents:UIControlEventTouchUpInside];   // while it has no menu
         [_extrasBox addSubview:_extras];
         [self addSubview:_extrasBox];
         self.extrasHidden = _extrasHidden;
     }
     // While a translation is worked out the glyph turns into a spinner, and the menu has nothing to ask a second time.
-    BOOL translating = _translating && _translating == _lines;
+    BOOL translating = isTranslating(_track);
+    BOOL sharesOnly = !_hasSpoken && !_hasTranslation && !translatable;
     UIButtonConfiguration *config = _extras.configuration;
-    if (config.showsActivityIndicator != translating) {
+    if (!config.image || config.showsActivityIndicator != translating || _extras.showsMenuAsPrimaryAction == sharesOnly) {
         config.showsActivityIndicator = translating;
+        config.image = [UIImage systemImageNamed:sharesOnly ? @"square.and.arrow.up" : SGTranslateSymbol()];
+        config.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:sharesOnly ? kShareGlyph : kExtrasGlyph
+                                                                                                       weight:UIImageSymbolWeightSemibold];
         _extras.configuration = config;
-        _extras.accessibilityValue = translating ? @"Translating" : nil;
+        _extras.showsMenuAsPrimaryAction = !sharesOnly;
+        _extras.accessibilityLabel = sharesOnly ? SGL(@"Share Lyrics") : SGL(@"Pronunciation, translation and sharing");
+        _extras.accessibilityValue = translating ? SGL(@"Translating") : nil;
     }
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
     if (_hasSpoken) {
         BOOL on = SGFlag(SGRKeyLyricsPronunciation, NO);
-        [items addObject:[UIAction actionWithTitle:on ? @"Hide Pronunciation" : @"Show Pronunciation"
+        [items addObject:[UIAction actionWithTitle:SGL(on ? @"Hide Pronunciation" : @"Show Pronunciation")
                                              image:[UIImage systemImageNamed:@"character.phonetic"] identifier:nil
                                            handler:^(UIAction *action) { SGRSetLyricsTextShown(SGRLyricsTextPronunciation, !on); }]];
     }
     if (_hasTranslation) {
         BOOL on = SGFlag(SGRKeyLyricsTranslation, NO);
-        [items addObject:[UIAction actionWithTitle:on ? @"Hide Translation" : @"Show Translation"
+        [items addObject:[UIAction actionWithTitle:SGL(on ? @"Hide Translation" : @"Show Translation")
                                              image:[UIImage systemImageNamed:@"character.bubble"] identifier:nil
                                            handler:^(UIAction *action) { SGRSetLyricsTextShown(SGRLyricsTextTranslation, !on); }]];
     }
@@ -960,18 +1300,21 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     if (_saved && _hasTranslation) {
         UIAction *source = [UIAction actionWithTitle:_saved.name image:[UIImage systemImageNamed:@"info.circle"] identifier:nil handler:^(UIAction *action) {}];
         source.subtitle = _saved.made ? [NSDateFormatter localizedStringFromDate:_saved.made dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle]
-                                      : @"Date unknown";
+                                      : SGL(@"Date unknown");
         source.attributes = UIMenuElementAttributesDisabled;
         NSMutableArray<UIMenuElement *> *about = [NSMutableArray arrayWithObject:source];
         // Not while a translator works: its next batch would save the file again.
         if (_saved.deletable && !translating) {
             NSString *track = _track, *language = _savedLanguage;
-            UIAction *delete = [UIAction actionWithTitle:@"Delete This Translation" image:[UIImage systemImageNamed:@"trash"] identifier:nil
-                                                 handler:^(UIAction *action) { SGLyricsDeleteSavedTranslation(track, language); }];
+            UIAction *delete = [UIAction actionWithTitle:SGL(@"Delete This Translation") image:[UIImage systemImageNamed:@"trash"] identifier:nil
+                                                 handler:^(UIAction *action) {
+                SGAskToErase(SGL(@"Delete This Translation?"), SGL(@"The song is translated again the next time you ask."), SGL(@"Delete"),
+                             ^{ SGLyricsDeleteSavedTranslation(track, language); });
+            }];
             delete.attributes = UIMenuElementAttributesDestructive;
             [about addObject:delete];
         }
-        [items addObject:[UIMenu menuWithTitle:@"Translated by" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:about]];
+        [items addObject:[UIMenu menuWithTitle:SGL(@"Translated by") image:nil identifier:nil options:UIMenuOptionsDisplayInline children:about]];
     }
     // Also for a song a source translated in part, as Musixmatch's community often has: the rest is filled in.
     // Said in each item: whether the song's words stay on the phone.
@@ -985,78 +1328,86 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
             [items addObject:action];
         };
         if (onDevice) {
-            offer(@"Translate on iPhone", @"translate", @"Apple's Translate, on this iPhone",
+            offer(SGL(@"Translate on iPhone"), SGTranslateSymbol(), SGL(@"Apple's Translate, on this iPhone"),
                   ^{ return [SGTranslationSource by:SGTranslatedOnDevice model:nil made:nil]; },
                   ^(NSArray<SGKaraokeLine *> *lines, NSString *track, NSString *to, SGRTranslated progress, SGRTranslated done) {
                 [SGOnDeviceTranslation translate:textsOf(lines) to:to from:weakSelf done:done];
             });
         }
         if (intelligence) {
-            offer(@"Translate with Apple Intelligence", @"apple.intelligence", @"On this iPhone",
+            // symbol: Apple Intelligence translates from iOS 26 on
+            offer(SGL(@"Translate with Apple Intelligence"), @"apple.intelligence", SGL(@"On this iPhone"),
                   ^{ return [SGTranslationSource by:SGTranslatedByAppleIntelligence model:nil made:nil]; },
                   ^(NSArray<SGKaraokeLine *> *lines, NSString *track, NSString *to, SGRTranslated progress, SGRTranslated done) {
                 [SGOnDeviceTranslation translateWithAppleIntelligence:textsOf(lines) to:to song:SGLyricsSongName(track) progress:^(NSArray<NSString *> *soFar) { progress(soFar, nil); } done:done];
             });
         }
         // The provider and model are read as the item is tapped, which is when the request is made.
-        if (ai) offer([@"Translate with " stringByAppendingString:SGAITranslatorName()], @"sparkles",
-                      [@"Sends the lyrics to " stringByAppendingString:SGAITranslatorRecipient()], ^{ return SGAITranslatorSource(); },
+        if (ai) offer([NSString stringWithFormat:SGL(@"Translate with %@"), SGAITranslatorName()], @"sparkles",
+                      [NSString stringWithFormat:SGL(@"Sends the lyrics to %@"), SGAITranslatorRecipient()], ^{ return SGAITranslatorSource(); },
                       ^(NSArray<SGKaraokeLine *> *lines, NSString *track, NSString *to, SGRTranslated progress, SGRTranslated done) {
             SGLyricsTranslateWithAI(track, lines, to, done);
         });
     }
-    _extras.menu = [UIMenu menuWithChildren:items];
-    _extrasBox.hidden = NO;
+    if (!sharesOnly) {
+        __weak SGRKaraokeView *weakSelf = self;
+        UIAction *share = [UIAction actionWithTitle:SGL(@"Share Lyrics") image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil
+                                            handler:^(UIAction *action) { [weakSelf shareSung]; }];
+        [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[share]]];
+    }
+    _extras.menu = sharesOnly ? nil : [UIMenu menuWithChildren:items];
+    _extrasBox.hidden = _awaitsLanguage;
     [self setNeedsLayout];
 }
 
 // The song's lines into the Lyrics page's language, or the phone's: each line without a translation takes
 // the translator's, and translations are switched on so the answer shows. The whole song goes, for the sense.
 - (void)translateWith:(SGRTranslator)translator source:(SGTranslationSource *)source {
-    NSArray<SGKaraokeLine *> *lines = _lines;
+    // Starred words can be filled in meanwhile: the page then shows the same lines with other words.
+    NSArray<SGKaraokeLine *> *asked = _lines;
     NSString *track = _track;
-    if (!lines.count || _translating == lines) return;
-    _translating = lines;
-    [self offerExtras];
+    if (!asked.count || !track || isTranslating(track)) return;
+    setTranslating(track, YES);
     NSString *language = SGLyricsTranslationTarget();
     // Kept a batch at a time too, so a translation cut off by Spotify closing keeps what was done.
-    translator(lines, track, language, ^(NSArray<NSString *> *soFar, NSString *error) {
+    translator(asked, track, language, ^(NSArray<NSString *> *soFar, NSString *error) {
+        NSArray<SGKaraokeLine *> *lines = SGKaraokeOnlyWordsDiffer(asked, self->_lines) ? self->_lines : asked;
         [self takeTranslations:soFar into:lines];
-        [self saved:SGLyricsSaveTranslation(track, language, lines, source) for:lines in:language];
+        [self save:lines of:track in:language from:source last:NO];
     }, ^(NSArray<NSString *> *translations, NSString *error) {
-        if (self->_translating == lines) self->_translating = nil;
+        NSArray<SGKaraokeLine *> *lines = SGKaraokeOnlyWordsDiffer(asked, self->_lines) ? self->_lines : asked;
         // Translations can come with a note, which names the lines left out. Those lines stay untranslated, and
         // asking again sends only them.
         if (translations) {
             [self takeTranslations:translations into:lines];
-            [self saved:SGLyricsSaveTranslation(track, language, lines, source) for:lines in:language];
+            [self save:lines of:track in:language from:source last:YES];
             if (lines == self->_lines) self->_untranslated = anyUntranslated(lines);
         }
-        [self offerExtras];
+        setTranslating(track, NO);
         if (error) {
             BOOL needsDownload = [source.by isEqualToString:SGTranslatedOnDevice] && [error hasPrefix:@"Download "];
-            NSString *title = translations ? @"Partly Translated" : SGLyricsErrorTitle(error);
+            NSString *title = SGL(translations ? @"Partly Translated" : SGLyricsErrorTitle(error));
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                           message:error preferredStyle:UIAlertControllerStyleAlert];
+                                                                           message:SGL(error) preferredStyle:UIAlertControllerStyleAlert];
             // Over the player, which is dark whatever the system's appearance.
-            SGPresentDark(alert);
             if (needsDownload) {
-                [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-                UIAlertAction *open = [UIAlertAction actionWithTitle:@"Open Settings" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [alert addAction:[UIAlertAction actionWithTitle:SGL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+                UIAlertAction *open = [UIAlertAction actionWithTitle:SGL(@"Open Settings") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                     [SGOnDeviceTranslation openTranslateSettings];
                 }];
                 [alert addAction:open];
                 alert.preferredAction = open;
-            } else if ([error containsString:@"Mod Settings"]) {
-                [alert addAction:[UIAlertAction actionWithTitle:@"Dismiss" style:UIAlertActionStyleCancel handler:nil]];
-                UIAlertAction *open = [UIAlertAction actionWithTitle:@"Open Settings" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            } else if ([error containsString:@"Vitrine settings"]) {
+                [alert addAction:[UIAlertAction actionWithTitle:SGL(@"Dismiss") style:UIAlertActionStyleCancel handler:nil]];
+                UIAlertAction *open = [UIAlertAction actionWithTitle:SGL(@"Open Settings") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                     SGOpenModSettings(nil);
                 }];
                 [alert addAction:open];
                 alert.preferredAction = open;
             } else {
-                [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+                [alert addAction:[UIAlertAction actionWithTitle:SGL(@"OK") style:UIAlertActionStyleCancel handler:nil]];
             }
+            SGPresentDark(alert);
             [SGTopController() presentViewController:alert animated:YES completion:nil];
         }
     });
@@ -1071,24 +1422,40 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
 
 - (void)dropLines {
     _lines = nil;
-    _passedOver = nil;
+    _foreign = NO;
+    _foreignLines = nil;
+    _foreignLanguage = nil;
+    _awaitsLanguage = NO;
+    _passedOver = _waiting = _coming = nil;
     _builtWidth = 0;
+    _seekAt = 0;   // a tap's hold is on the old song's time
     [self creditTo:nil];
     [self dropLineViews];
     [self offerExtras];
 }
 
-// The menu names who made the song's translation as soon as it is saved, if the song is still the one shown.
-- (void)saved:(SGTranslationSource *)source for:(NSArray<SGKaraokeLine *> *)lines in:(NSString *)language {
-    if (!source || lines != _lines) return;
-    _saved = source;
-    _savedLanguage = language;
-    [self offerExtras];
+// The menu names who made the song's translation as soon as it is on disk, if the song is still the one shown. The whole
+// of it (`last`) is announced then, for the page of the player's other way up, which shows the same lines; not before, or
+// that one would read the file without it.
+- (void)save:(NSArray<SGKaraokeLine *> *)lines of:(NSString *)track in:(NSString *)language from:(SGTranslationSource *)source last:(BOOL)last {
+    __block SGTranslationSource *dated = nil;
+    dated = SGLyricsSaveTranslation(track, language, lines, source, ^(BOOL written) {
+        if (written && last) {
+            self->_announces = lines == self->_lines;
+            [NSNotificationCenter.defaultCenter postNotificationName:SGLyricsTranslationsDidChangeNotification object:track];
+            self->_announces = NO;
+        }
+        if (!written || lines != self->_lines) return;
+        self->_saved = dated;
+        self->_savedLanguage = language;
+        [self offerExtras];
+    });
 }
 
-// The saved translations deleted, or Translate any song switched: the song is synced again and redrawn.
-- (void)translationsChanged {
-    if (!_lines) return;
+// The saved translations deleted, one made on another page, or Translate any song switched: the song is synced again and
+// redrawn. One that names a song is that song's alone.
+- (void)translationsChanged:(NSNotification *)note {
+    if (!_lines || _announces || (note.object && ![note.object isEqual:_track])) return;
     [self timeLines];
     [self restyle];
 }
@@ -1117,9 +1484,9 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
 // While the page is scrolled by hand the stack stands still, and so does what places it: the room can
 // change meanwhile (the player's controls go as a scroll starts, and the anchor moves with the height)
 // and a break can open or close, and a line made for the view then went by the new anchor while the
-// lines beside it kept the old one, the two running into each other.
+// lines beside it kept the old one, the two running into each other. A host's new anchor moves them all alike.
 - (CGFloat)topOfLine:(NSInteger)index {
-    CGFloat anchor = _browsing ? _browseAnchor : self.bounds.size.height * SGKaraokeAnchor;
+    CGFloat anchor = _browsing ? _browseAnchor : [self restingAnchor];
     NSInteger openBreak = _browsing ? _browseBreak : _openBreak;
     CGFloat top = anchor + _tops[index].doubleValue + [self roomBefore:index] - _focusTop;
     return openBreak >= 0 && index >= openBreak ? top + [self breakRoom] : top;
@@ -1181,9 +1548,9 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
             return YES;
         };
         if (self->_plain) [view showPlain];
-        [view markMeaning:self->_meanings[@(index)]];
         [self->_scroll addSubview:view];
         self->_shown[@(index)] = view;
+        [self dressLine:view at:@(index)];
         [self placeLine:view at:index animated:NO];
     }];
     return view;
@@ -1251,11 +1618,16 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     CGFloat scale = distance == 0 ? 1 : SGKaraokeDimScale;
     CGAffineTransform transform = CGAffineTransformMakeScale(scale, scale);
     BOOL open = [self isOpen:index];
+    // An earlier line that no longer fits above the sung one goes as a whole, rather than row by row under the edge. A
+    // quarter of a row is let over it, which is the empty top of the row. It is back for scrolling by hand (standStill), and
+    // stays for VoiceOver, which reads up through the lines.
+    BOOL left = !_browsing && !_homing && index < _focus && CGRectGetMinY(frame) < -_font.lineHeight / 4 && !UIAccessibilityIsVoiceOverRunning();
     // The backing row comes or goes in the same move, and the center is the middle of the height it leaves.
     void (^place)(void) = ^{
         view.backingShown = open;
         view.center = CGPointMake(view.right ? CGRectGetMaxX(frame) : self->_margin, CGRectGetMinY(frame) + view.bounds.size.height / 2);
         view.transform = transform;
+        view.alpha = left ? 0 : 1;
     };
     view.blur = distance == 0 || _browsing ? 0 : MIN(_maxBlur, distance * _blurPerLine);
     BOOL near = CGRectIntersectsRect(CGRectInset(self.bounds, 0, -height / 2), frame)
@@ -1264,12 +1636,7 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
         place();
         return;
     }
-    // Under Reduce Motion the stack moves as one block, without the stagger or the overshoot.
-    BOOL reduced = SGRReduceMotion();
-    NSTimeInterval delay = reduced || below <= 0 ? 0 : MIN(0.3, below * 0.04);
-    [UIView animateWithDuration:reduced ? kReducedMove : 0.7 delay:delay usingSpringWithDamping:reduced ? 1 : 0.86 initialSpringVelocity:0
-                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                     animations:place completion:nil];
+    moveLines(below <= 0 ? 0 : MIN(kMoveStaggerMost, below * kMoveStagger), place, nil);
 }
 
 // The sung line rests at the anchor and the rest stack around it; lines below it follow a beat
@@ -1277,24 +1644,44 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
 // below, lit; the stack moves on to it once the line at the anchor is sung out.
 - (void)placeLinesAnimated:(BOOL)animated {
     [self stir];
-    if (_browsing || !_tops.count) return;
+    if (!_tops.count) return;
+    if (_browsing) {
+        // The stack stands still, but it may be another one: the text's size or a translation changed its height.
+        [self placeCreditAnimated:NO];
+        [self leaveRoom];
+        return;
+    }
     memcpy(_open, _cued, sizeof(_open));
     _openCount = _cuedCount;
     _focusTop = _tops[(NSUInteger)MAX(_focus, 0)].doubleValue + [self roomBefore:MAX(_focus, 0)];
+    [self placeShownLinesAnimated:animated];
+    [self leaveRoom];
+}
+
+// Room to scroll until the first line or the last one reaches the anchor.
+- (void)leaveRoom {
+    NSInteger openBreak = _browsing ? _browseBreak : _openBreak;
+    CGFloat lastTop = _tops.lastObject.doubleValue + [self roomBefore:(NSInteger)_tops.count - 1] + (openBreak >= 0 ? [self breakRoom] : 0);
+    _scroll.contentInset = UIEdgeInsetsMake(_focusTop, 0, MAX(0, lastTop - _focusTop), 0);
+}
+
+- (void)placeShownLinesAnimated:(BOOL)animated {
+    if (animated && SGRReduceMotion()) {
+        [self dissolve];
+        animated = NO;
+    }
     [self showLinesInSight];
     for (NSNumber *key in _shown) [self placeLine:_shown[key] at:key.integerValue animated:animated];
-    [self placeBreak];
+    // Lines scrolled by hand left no room for a break that opened since.
+    if (!_browsing || _openBreak < 0 || _openBreak == _browseBreak) [self placeBreak];
     [self placeCreditAnimated:animated];
-    // Room to scroll until the first line or the last one reaches the anchor.
-    CGFloat lastTop = _tops.lastObject.doubleValue + [self roomBefore:(NSInteger)_tops.count - 1] + (_openBreak >= 0 ? [self breakRoom] : 0);
-    _scroll.contentInset = UIEdgeInsetsMake(_focusTop, 0, MAX(0, lastTop - _focusTop), 0);
 }
 
 // The credit, under the last line as Spotify's and Apple Music's are: it moves with the stack, so it is seen at the
 // song's end or scrolled to, rather than over every line.
 - (void)placeCreditAnimated:(BOOL)animated {
     if (!_tops.count || !_credit.text.length) return;
-    CGFloat anchor = _browsing ? _browseAnchor : self.bounds.size.height * SGKaraokeAnchor;
+    CGFloat anchor = _browsing ? _browseAnchor : [self restingAnchor];
     NSInteger openBreak = _browsing ? _browseBreak : _openBreak;
     CGFloat width = MAX(self.bounds.size.width - 2 * _margin, 0);
     CGSize size = [_credit sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)];
@@ -1305,10 +1692,7 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
         _credit.frame = frame;
         return;
     }
-    BOOL reduced = SGRReduceMotion();
-    [UIView animateWithDuration:reduced ? kReducedMove : 0.7 delay:reduced ? 0 : 0.3 usingSpringWithDamping:reduced ? 1 : 0.86 initialSpringVelocity:0
-                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{ self->_credit.frame = frame; } completion:nil];
+    moveLines(kMoveStaggerMost, ^{ self->_credit.frame = frame; }, nil);
 }
 
 // The dots, at the anchor for as long as a break is open, against the edge the line after it is on.
@@ -1320,6 +1704,10 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     }
     if (!_dots) {
         _dots = [[SGKaraokeBreakView alloc] initWithFont:_font];
+    }
+    // Off the page they lost their timeline, so they are timed again as they come back.
+    if (_dots.superview != _scroll) {
+        [_scroll addSubview:_dots];
         _dotsLine = -1;
     }
     if (_dotsLine != _openBreak) {
@@ -1334,7 +1722,6 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
         }
         _dotsLine = _openBreak;
     }
-    if (_dots.superview != _scroll) [_scroll addSubview:_dots];
     SGKaraokeLine *dotLine = _lines[(NSUInteger)_openBreak];
     if (_style.romanisedReplace) {
         SGKaraokeLine *rom = SGLyricsRomanisedLine(dotLine, _style.japanese);
@@ -1349,7 +1736,7 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
 - (void)creditTo:(NSString *)source {
     _creditSource = source;
     BOOL shown = source.length && (_crediting || SGLyricsCreditRequired(source));
-    NSString *text = shown ? [NSString stringWithFormat:@"Lyrics from %@", source] : nil;
+    NSString *text = shown ? [NSString stringWithFormat:SGL(@"Lyrics from %@"), source] : nil;
     _creditLinks = shown ? SGLyricsCreditLinks(source) : nil;
     _credit.accessibilityTraits = _creditLinks.count ? UIAccessibilityTraitLink : UIAccessibilityTraitStaticText;
     if (text == _credit.text || [text isEqualToString:_credit.text]) return;
@@ -1360,7 +1747,12 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
 
 - (NSArray *)accessibilityElements {
     NSMutableArray *elements = [NSMutableArray array];
-    for (NSNumber *key in [[_shown allKeys] sortedArrayUsingSelector:@selector(compare:)]) [elements addObject:_shown[key]];
+    for (NSNumber *key in [[_shown allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        SGKaraokeLineView *line = _shown[key];
+        [elements addObject:line];
+        // The line is one element and hides what is in it, so its quote stands after it.
+        if (line.meaningBubble) [elements addObject:line.meaningBubble];
+    }
     if (_extrasBox && !_extrasBox.hidden) [elements addObject:_extrasBox];
     if (!_credit.hidden) [elements addObject:_credit];
     if (_sing && !_sing.hidden) [elements addObject:_sing];
@@ -1378,10 +1770,23 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     _showing = showing;
     self.hidden = !showing;
     if (showing && !_browsing) _scroll.contentOffset = CGPointZero;
+    // Lines that come while the page is looked at fade in; ones that were there as it opened are just there.
+    if (showing && !_sample && self.window && CACurrentMediaTime() - _trackAt > kRestyleFade) {
+        CABasicAnimation *come = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        come.fromValue = @0;
+        come.duration = kRestyleFade;
+        [_scroll.layer addAnimation:come forKey:@"come"];
+    }
     _credit.hidden = !showing || !_credit.text.length;
     for (UIView *sibling in self.superview.subviews) {
         if (sibling != self) sibling.alpha = showing ? 0 : 1;
     }
+}
+
+// The state's rather than SGPlayerSpeed, which is this iPhone's sound's: another device plays the song at Spotify's.
+- (double)songSpeed {
+    double speed = _sample ? 1 : SGPlayerState().playbackSpeed;
+    return speed > 0 ? speed : 1;
 }
 
 // The player's position run on by the frame times the display will show and eased toward each new
@@ -1404,8 +1809,9 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     BOOL running = raw != _reported;   // a paused player reports the same position every frame
     if (running) _stillSince = 0;
     else if (!_stillSince) _stillSince = shown;
-    double reported = raw + (running ? (shown - CACurrentMediaTime()) * 1000 : 0);
-    double predicted = _clock + (running ? (shown - _clockTime) * 1000 : 0);
+    double speed = self.songSpeed;
+    double reported = raw + (running ? (shown - CACurrentMediaTime()) * 1000 * speed : 0);
+    double predicted = _clock + (running ? (shown - _clockTime) * 1000 * speed : 0);
     double error = reported - predicted;
     // Read by the poll a few times a second, a clock run on at 1x would fall behind a faster song between
     // readings, so the position is taken as it is; the link eases on from there once it is back.
@@ -1427,15 +1833,39 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
     if (!(track == _track || [track isEqualToString:_track])) {
         SGLog(@"karaoke: page shows track %@, lyrics %@", track, [self linesFor:track] ? @"captured" : @"not captured yet");
         _track = track;
+        _trackAt = CACurrentMediaTime();
         [self dropLines];
     }
     NSArray<SGKaraokeLine *> *kept = _lines && track ? [self linesFor:track] : nil;
-    if (kept && kept != _lines && kept != _passedOver) {
-        if (!_hasTranslation && kept.count == _lines.count && SGKaraokeLinesTiming(kept) == SGKaraokeLinesTiming(_lines)
-            && SGKaraokeHasTranslations(kept)) {
-            // Musixmatch's translations come in a moment after the lines, as copies of them: the song is
-            // restyled with them where it stands.
-            SGLog(@"karaoke: translations of %@ came in", track);
+    BOOL looked = kept == _passedOver || (kept == _waiting && ([self isHeld] || isTranslating(track))) || (kept == _coming && _build == _comingBuild);
+    if (kept && kept != _lines && !looked) {
+        BOOL translated = !_hasTranslation && kept.count == _lines.count && SGKaraokeLinesTiming(kept) == SGKaraokeLinesTiming(_lines)
+            && SGKaraokeHasTranslations(kept);
+        BOOL words = !translated && SGKaraokeOnlyWordsDiffer(_lines, kept);
+        BOOL finer = !translated && !words && !_plain && !isTranslating(track) && timedFiner(kept, _lines);
+        // Another source's, or Spotify's own first and a source's after: other words, or the same at other times.
+        BOOL better = !translated && !words && !finer && !_plain && !isTranslating(track)
+            && SGKaraokeLinesTiming(kept) <= SGKaraokeLinesTiming(_lines) && !sameLines(kept, _lines);
+        if ((finer || better) && _tops && [self isHeld]) {
+            _waiting = kept;
+        } else if (better && _tops) {
+            SGLog(@"karaoke: better lines of %@ came in, %lu for %lu", track, (unsigned long)kept.count, (unsigned long)_lines.count);
+            [self replaceWith:kept];
+        } else if (translated || words || finer || better) {
+            // Musixmatch's translations come in a moment after the lines, as copies of them, and so do the words a
+            // source starred out: the song is restyled with them where it stands. So it is with the same lines timed
+            // finer, from a source that answered late.
+            SGLog(@"karaoke: %@ of %@ came in", translated ? @"translations" : words ? @"starred words" : @"finer timing", track);
+            if (finer || better) {
+                [self creditTo:nil];   // another source's, asked for below
+                _dotsLine = -1;
+                // A translation made for these words is theirs too, and may still be on its way into its file.
+                for (NSUInteger i = 0; finer && i < kept.count; i++) {
+                    if (!_lines[i].translationMade || kept[i].translation.length) continue;
+                    kept[i].translation = _lines[i].translation;
+                    kept[i].translationMade = YES;
+                }
+            }
             if (_tops) {
                 _lines = kept;
                 [self timeLines];
@@ -1454,8 +1884,11 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
             _builtWidth = 0;
             [self creditTo:nil];
             [self dropLineViews];
-        } else {
+        } else if (!isTranslating(track)) {   // else looked at again once the translation is in
             _passedOver = kept;
+            if (!_sample && sameLines(kept, _lines)) [self creditTo:SGLyricsCreditFor(track)];   // another source's
+        } else {
+            _waiting = kept;
         }
     }
     if (!_lines && track && (_lines = [self linesFor:track])) {
@@ -1490,7 +1923,7 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
 // Whether the playing song moves something on the page now or within kWakeLead: a sung line's words still
 // rising, sweeping or glowing, the dots that run at 1x while the song does not, or a change of what is sung.
 - (BOOL)movesSoon:(double)now {
-    double speed = _sample ? 1 : SGPlayerSpeed();
+    double speed = self.songSpeed;
     if (_dots.superview && speed != 1) return YES;   // they are put back on the song as it drifts from them
     for (NSUInteger i = 0; i < _sungCount; i++) {
         if (now < _spans[_sung[i]].settled) return YES;
@@ -1545,8 +1978,7 @@ static BOOL sweeps(SGKaraokeLine *run, BOOL sweepsEstimates) {
         _openBreak = openBreak;
         _arrangement++;
         if (openBreak < 0) [_dots removeFromSuperview];
-        // With Reduce Motion a row is there or it is not: nothing grows, and the lines under it do not slide.
-        [self placeLinesAnimated:(glide || !jump) && !(recued && SGRReduceMotion())];
+        [self placeLinesAnimated:glide || !jump];
     } else {
         [self showLinesInSight];   // the page may be scrolling by hand, or springing back
     }

@@ -19,8 +19,21 @@
 // back and forth and removes each (checkLight).
 //
 //     ./build.sh && CFFIXED_USER_HOME=<empty dir> ../build/download light
+//
+// `combined` checks Combined, the full model and Instruments together, with stand-ins of their sizes and no download:
+// what is missing, the sizes it says, and what each removal takes (checkCombined).
+//
+//     ./build.sh && CFFIXED_USER_HOME=<empty dir> ../build/download combined
+// `drops` checks a connection that keeps breaking, against a server of its own on this Mac: the fourth break ends the
+// download, and the next one carries on from there (checkDrops).
+//
+//     ./build.sh && CFFIXED_USER_HOME=<empty dir> ../build/download drops
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
+#import <netinet/in.h>
 #import <objc/runtime.h>
+#import <sys/socket.h>
+#import "Shared/ModelDownload/SGModelStore.h"
 #import "Shared/Sing/Sing.h"
 
 static int failures;
@@ -101,6 +114,69 @@ static int checkUpdate(NSURL *sing) {
     return failures ? 1 : 0;
 }
 
+// Combined has no files of its own: Ready with both of its models in, their folders in the order they run; missing the one
+// that is not, whose size is what the next download brings. The other models are never its parts.
+static int checkCombined(NSURL *sing) {
+    NSURL *full = [sing URLByAppendingPathComponent:@"separator-ane.mlmodelc"], *stems = [sing URLByAppendingPathComponent:@"separator-stems.mlmodelc"];
+    NSDictionary *fullFiles = @{@"metadata.json": @2333, @"coremldata.bin": @388, @"analytics/coremldata.bin": @243, @"model.mil": @1346642,
+                                @"weights/weight.bin": @209077208};
+    NSDictionary *stemsFiles = @{@"metadata.json": @2482, @"coremldata.bin": @493, @"analytics/coremldata.bin": @243, @"model.mil": @541661,
+                                 @"weights/weight.bin": @21359424};
+    SGModelStore *store = SGSingModels();
+    NSString *both = SGModelBytes(210426814 + 21904303);
+    SGSetSingChosenModel(SGSingModelCombined);
+    CHECK(SGSingModelCurrentState() == SGSingModelMissing && !SGSingModelURLs() && store.missing.count == 2 && [store.sizeText isEqualToString:both] && [store.downloadText isEqualToString:both],
+          @"with neither model it is missing both, %@ in all", store.sizeText);
+
+    standIn(full, fullFiles);
+    standIn([sing URLByAppendingPathComponent:@"separator-light.mlmodelc"], @{@"weights/weight.bin": @30040968});
+    SGSingCancelModelDownload();   // nothing to stop: it has the folders looked at again
+    CHECK(SGSingModelCurrentState() == SGSingModelMissing && [store.missing isEqualToArray:@[@(SGSingModelStems)]] && [store.sizeText isEqualToString:both]
+          && [store.downloadText isEqualToString:SGModelBytes(21904303)], @"with the full model in it is missing Instruments, %@ of %@", store.downloadText, store.sizeText);
+    [NSUserDefaults.standardUserDefaults setInteger:5000000 forKey:@"spotifyglass.sing.stems.downloadPaused"];
+    CHECK(SGSingModelPausedBytes() == 5000000, @"and what came in of Instruments alone is what it carries on from");
+
+    standIn(stems, stemsFiles);
+    SGSingCancelModelDownload();
+    NSArray *order = @[full.path, stems.path];
+    CHECK(SGSingModelCurrentState() == SGSingModelReady && [[SGSingModelURLs() valueForKey:@"path"] isEqual:order] && [SGSingModelInUseSizeText() isEqualToString:both],
+          @"with both in it is Ready, the full model first (%@)", [[SGSingModelURLs() valueForKey:@"lastPathComponent"] componentsJoinedByString:@", "]);
+    // The folders count a few bytes of their own.
+    CHECK(SGSingOtherModelsBytes() >= 30040968 && SGSingOtherModelsBytes() < 30100000, @"only Light is another model (%lld bytes)", SGSingOtherModelsBytes());
+    SGSingDeleteOtherModels();
+    CHECK(exists(full) && exists(stems) && !SGSingOtherModelsBytes(), @"removing the others leaves both of its models");
+
+    SGSetSingChosenModel(SGSingModelStems);
+    CHECK(SGSingModelCurrentState() == SGSingModelReady && SGSingModelURLs().count == 1, @"Instruments alone is the same copy");
+    SGSingDeleteModel();
+    SGSetSingChosenModel(SGSingModelCombined);
+    CHECK(exists(full) && [store.missing isEqualToArray:@[@(SGSingModelStems)]], @"and with Instruments removed, Combined is missing it");
+    SGSingDeleteModel();
+    CHECK(exists(full), @"removing what came in of the missing one leaves the full model");
+    standIn(stems, stemsFiles);
+    SGSingCancelModelDownload();
+    SGSingDeleteModel();
+    CHECK(!exists(full) && !exists(stems) && store.missing.count == 2, @"removing Combined with both in takes both");
+
+    // Every file already in the staging folders, so the run asks the server for none: it puts one model in and goes on to the other.
+    standIn([sing URLByAppendingPathComponent:@"download-ane"], fullFiles);
+    standIn([sing URLByAppendingPathComponent:@"download-stems"], stemsFiles);
+    __block double least = 1, half = 0;
+    __block BOOL throughout = YES;
+    id watch = [NSNotificationCenter.defaultCenter addObserverForName:SGSingChangedNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        if (store.downloading) least = MIN(least, store.progress), throughout &= [store.downloadText isEqualToString:both];
+        if (store.downloading && exists(full) && !exists(stems)) half = store.progress;
+    }];
+    SGSingDownloadModel();
+    runUntil(^BOOL { return !store.downloading; }, 30);
+    [NSNotificationCenter.defaultCenter removeObserver:watch];
+    CHECK(SGSingModelCurrentState() == SGSingModelReady && exists(full) && exists(stems) && !store.error, @"one download brings both models, one after the other (%@)", store.error ?: @"no error");
+    CHECK(least == 0 && half > 0.9 && throughout, @"its progress is both's (%.3f with the full model in) and it reads %@ throughout", half, both);
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:SGKeySingModel];
+    printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures ? 1 : 0;
+}
+
 // Light chosen, with the full model and the old one on the iPhone (stood in by files of their sizes): the light model
 // downloads from its own folder and is the model; the launch's cleanup leaves it alone; switching back and forth needs
 // no download; removing the other model leaves the chosen one, and removing the chosen one leaves Sing/ empty.
@@ -124,16 +200,16 @@ static int checkLight(NSURL *sing) {
     runUntil(^BOOL { return SGSingModelProgress() >= 0.3 || SGSingModelCurrentState() != SGSingModelDownloading; }, 600);
     CHECK(SGSingModelCurrentState() == SGSingModelDownloading, @"Light's download runs into its weights (%.0f%%)", SGSingModelProgress() * 100);
     SGSetSingChosenModel(SGSingModelFull);
-    SGSingDeleteOtherModel();
+    SGSingDeleteOtherModels();
     runUntil(^BOOL { return NO; }, 5);
     NSArray *after = [NSFileManager.defaultManager contentsOfDirectoryAtPath:sing.path error:nil];
-    CHECK(SGSingOtherModelBytes() == 0 && ![[after componentsJoinedByString:@" "] containsString:@"light"],
+    CHECK(SGSingOtherModelsBytes() == 0 && ![[after componentsJoinedByString:@" "] containsString:@"light"],
           @"switched and removed mid-download, nothing of Light is left (%@)", [after componentsJoinedByString:@", "]);
     SGSetSingChosenModel(SGSingModelLight);
     CHECK(SGSingModelPausedBytes() == 0, @"and Light has no paused bytes");
     CHECK(SGSingModelCurrentState() == SGSingModelMissing && !SGSingModelURL(), @"chosen, Light reads missing: the full model does not stand in for it");
-    CHECK(SGSingOtherModelBytes() > 209077208, @"the other model's bytes count the full model and the old one (%lld)", SGSingOtherModelBytes());
-    printf("Light's size reads %s, the full model's %s\n", SGSingModelSizeText().UTF8String, SGSingModelSizeTextOf(SGSingModelFull).UTF8String);
+    CHECK(SGSingOtherModelsBytes() > 209077208, @"the other model's bytes count the full model and the old one (%lld)", SGSingOtherModelsBytes());
+    printf("Light's size reads %s, the full model's %s\n", SGSingModelSizeText().UTF8String, [SGSingModels() sizeTextOf:SGSingModelFull].UTF8String);
 
     SGSingDownloadModelOverCellular();
     runUntil(^BOOL { return SGSingModelCurrentState() != SGSingModelDownloading; }, 900);
@@ -148,11 +224,83 @@ static int checkLight(NSURL *sing) {
     SGSetSingChosenModel(SGSingModelLight);
     CHECK([SGSingModelURL().path isEqualToString:light.path], @"and Light again");
 
-    SGSingDeleteOtherModel();
-    CHECK(!exists(full) && !exists(old) && exists(light) && SGSingOtherModelBytes() == 0, @"removing the other model removes the full one and the old one, not Light");
+    SGSingDeleteOtherModels();
+    CHECK(!exists(full) && !exists(old) && exists(light) && SGSingOtherModelsBytes() == 0, @"removing the other model removes the full one and the old one, not Light");
     SGSingDeleteModel();
     NSArray *left = [NSFileManager.defaultManager contentsOfDirectoryAtPath:sing.path error:nil];
     CHECK(!left.count && SGSingModelCurrentState() == SGSingModelMissing, @"removing Light leaves Sing/ empty (%@)", [left componentsJoinedByString:@", "]);
+    printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures ? 1 : 0;
+}
+
+// Serves `body` on a port of its own, which it returns: each of the first `drops` answers breaks off after `most` bytes.
+static int sg_served;
+static long long sg_from[16];   // where each answer began
+static int serve(NSData *body, int drops, long long most) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t length = sizeof address;
+    if (bind(listener, (struct sockaddr *)&address, length) || listen(listener, 8) || getsockname(listener, (struct sockaddr *)&address, &length)) return 0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        for (;;) {
+            int client = accept(listener, NULL, NULL);
+            if (client < 0) return;
+            int on = 1;
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+            char request[8192];
+            size_t got = 0;
+            ssize_t n;
+            while (got < sizeof request - 1 && (n = read(client, request + got, sizeof request - 1 - got)) > 0) {
+                got += (size_t)n;
+                request[got] = 0;
+                if (strstr(request, "\r\n\r\n")) break;
+            }
+            const char *range = strcasestr(request, "range: bytes=");
+            long long total = (long long)body.length, from = range ? atoll(range + strlen("range: bytes=")) : 0;
+            int number = sg_served++;
+            if (number < 16) sg_from[number] = from;
+            NSMutableString *head = [NSMutableString stringWithFormat:@"HTTP/1.1 %@\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"
+                                     @"ETag: \"weights\"\r\nContent-Length: %lld\r\nConnection: close\r\n", range ? @"206 Partial Content" : @"200 OK", total - from];
+            if (range) [head appendFormat:@"Content-Range: bytes %lld-%lld/%lld\r\n", from, total - 1, total];
+            [head appendString:@"\r\n"];
+            write(client, head.UTF8String, strlen(head.UTF8String));
+            long long end = number < drops ? MIN(total, from + most) : total;
+            while (from < end && (n = write(client, (const char *)body.bytes + from, (size_t)(end - from))) > 0) from += n;
+            // What was sent is read before the connection goes.
+            usleep(300000);
+            close(client);
+        }
+    });
+    return ntohs(address.sin_port);
+}
+
+static int checkDrops(void) {
+    NSMutableData *body = [NSMutableData dataWithLength:8 << 20];
+    arc4random_buf(body.mutableBytes, body.length);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(body.bytes, (CC_LONG)body.length, digest);
+    static char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    static SGModelFile file;
+    file = (SGModelFile){.path = @"weights.bin", .size = (long long)body.length, .sha256 = hex};
+    static SGModelFiles model;
+    model = (SGModelFiles){.folder = @"m", .staging = @"download-m", .pausedKey = @"spotifyglass.harness.paused", .files = &file, .count = 1};
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:model.pausedKey];
+    int port = serve(body, 4, 1 << 20);
+    SGModelStore *store = [[SGModelStore alloc] initWithModels:&model count:1 repo:[NSString stringWithFormat:@"http://127.0.0.1:%d/", port]
+                                                       folder:@"Drops" key:@"spotifyglass.harness.model"];
+    store.notification = @"harness";
+    store.tag = @"drops";
+    store.owner = @"the harness";
+    store.noun = @"the file";
+    [store downloadOverCellular];
+    runUntil(^BOOL { return !store.downloading; }, 60);
+    CHECK(store.error && sg_served == 4, @"the fourth break ends the download (%d answers, %@)", sg_served, store.error);
+    CHECK(store.pausedBytes > 0, @"what came in counts as paused (%lld bytes)", store.pausedBytes);
+    [store download];
+    runUntil(^BOOL { return !store.downloading; }, 60);
+    CHECK(sg_served == 5 && sg_from[4] > sg_from[3], @"the next download carries on from byte %lld, not from the start", sg_from[4]);
+    CHECK(store.url && !store.error && !store.pausedBytes, @"and the file is in place and checked (%@)", store.error ?: @"no error");
     printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
@@ -167,7 +315,10 @@ int main(int argc, char **argv) {
         // The defaults outlive CFFIXED_USER_HOME's folder (cfprefsd keeps them): every check starts on the full model.
         [NSUserDefaults.standardUserDefaults removeObjectForKey:SGKeySingModel];
         if (argc > 1 && !strcmp(argv[1], "dev")) return checkDev(sing);
+        if (argc > 1 && !strcmp(argv[1], "combined")) return checkCombined(sing);
         if (argc > 1 && !strcmp(argv[1], "light")) return checkLight(sing);
+
+        if (argc > 1 && !strcmp(argv[1], "drops")) return checkDrops();
 
         if (argc > 1 && !strcmp(argv[1], "update")) return checkUpdate(sing);
 

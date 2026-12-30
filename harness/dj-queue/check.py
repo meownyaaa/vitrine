@@ -212,7 +212,31 @@ static id skipForward(SPTPlayerTrack *t) {
         testState.isPaused = NO;
     }); return @YES;
 }
-''' + function('shownDJTrack') + function('shownDJStateBase') + function('lastOfSegment') + function('finishDJLanding') + function('landAtSegmentEnd') + function('skipRepeatedCurrentIntoOutro')
+''' + function('shownDJTrack') + function('shownDJStateBase') + function('lastOfSegment') + function('finishDJLanding') + function('landAtSegmentEnd') + function('skipRepeatedCurrentIntoOutro') + r'''
+#import <objc/message.h>
+static NSMutableDictionary<NSString *, NSDictionary *> *sMoved;
+static NSMutableArray<NSString *> *sOrder;
+static NSMutableDictionary *sKept;
+static NSMutableSet *sBounced;
+static NSUInteger sOrderVersion;
+static BOOL sOwnQueueCommand;
+static NSArray<NSString *> *sMovedBefore;
+@interface TestWrapper : NSObject @end
+static NSMutableArray<NSString *> *given;
+@implementation TestWrapper
+- (id)queueTrack:(SPTPlayerTrack *)track { assert(sOwnQueueCommand); [given addObject:track.URI]; return @YES; }
+- (id)queueTrackPlayNext:(SPTPlayerTrack *)track { return @YES; }
+@end
+static __weak id sWrapper;
+static id queueWrapper(void) { static TestWrapper *w; if (!w) w = [TestWrapper new]; return w; }
+static BOOL queueByHand(NSArray<SPTPlayerTrack *> *songs);
+static SPTPlayerTrack *song(NSString *uid);
+static void moved(NSString *name) {
+    SPTPlayerTrack *src = song([@"q" stringByAppendingString:name]), *row = song([@"mq" stringByAppendingString:name]);
+    src.provider = @"queue"; row.URI = src.URI;
+    sMoved[row.UID] = @{@"row": row, @"src": src};
+}
+''' + '\n'.join(function(n) for n in ['movedBySource','movedToCome','movedURIs','queueByHand','queueMovedNext','forgetOrder']) + '\n'
     tests = tests.replace('    puts("DJ history and spent-track decisions: PASS");', r'''
     float left[8], right[8]; for (int i=0;i<8;i++) left[i]=right[i]=.25;
     AudioBufferList buffers = {2, {{1,sizeof left,left},{1,sizeof right,right}}};
@@ -293,7 +317,97 @@ static id skipForward(SPTPlayerTrack *t) {
         NSLog(@"Unexpected commands before outro acknowledgement: %@", commands);
     assert([commands isEqualToArray:@[@"skip destination"]]);
     skipAcknowledgementDelay = .08;
-    puts("DJ history, duplicate outro and uninterrupted transport bridge: PASS");''')
+    puts("DJ history, duplicate outro and uninterrupted transport bridge: PASS");
+    // Songs queued by hand and moved among the DJ's rows go back to the core when the order is given up: in the user's
+    // order, without one removed since and one that the core was given for its turn.
+    sMoved = [NSMutableDictionary dictionary]; given = [NSMutableArray array];
+    for (NSString *name in @[@"A", @"B", @"C", @"D"]) moved(name);
+    sOrder = [@[@"mqC", @"1", @"mqB", @"mqA", @"mqD"] mutableCopy];
+    sHidden = [NSMutableSet setWithObject:@"mqB"];
+    assert(queueMovedNext(sMoved[@"mqD"][@"src"]));
+    sMovedBefore = @[@"spotify:track:before"];
+    NSArray *kept = @[@"spotify:track:before", @"spotify:track:qC", @"spotify:track:qA"];
+    assert([movedURIs() isEqual:kept]);
+    sMovedBefore = nil;
+    forgetOrder();
+    [sHidden removeAllObjects];
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
+    NSArray *back = @[@"spotify:track:qC", @"spotify:track:qA"];
+    assert([given isEqual:back] && !sMoved.count && !sOrder.count && !sOwnQueueCommand);
+    forgetOrder();
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
+    assert(given.count == 2);
+    puts("Songs moved among the DJ's rows go back to the queue: PASS");''')
     path.write_text(prelude + '\n'.join(function(n) for n in names) + handover + tests)
     subprocess.run(['xcrun','clang','-fobjc-arc','-Werror','-Wno-unused-function','-framework','Foundation',str(path),'-o',str(Path(tmp)/'check')],check=True)
     subprocess.run([str(Path(tmp)/'check')],check=True)
+
+# sHidden says which moved songs the user removed, so the order is given up before it is cleared.
+for name in ('leaveDJ', 'lineUpTheFutureFor'):
+    body = function(name)
+    assert body.index('forgetOrder();') < body.index('[sHidden removeAllObjects];'), name
+assert '@"moved": movedURIs()' in function('saveSession')
+restore = function('restoreSession')
+assert restore.index('queueMovedBefore();') < restore.index('clearSavedSession();')
+# Next falls through to Spotify where the crossing into the outro cannot be muted, as on Spotify Connect.
+assert 'if (outro && canMuteDJLocally()) {' in source
+print('Moved songs over a launch, and Next without local sound: PASS')
+
+# Spotify 9.1.90 shows no snackbar for the rows Edit removes. A hook on every UIControl that looked for its Undo could take
+# another snackbar's tap (PR 227), so none of its parts may come back; Undo stays Spotify's for the queue's own rows.
+for gone in ('isDJRemoveUndo(', 'sEditUndoButton', 'sEditUndoSnackbar', 'findSnackbarButtons(', 'snackbarRootForButton(', 'invokingDJUndo'):
+    assert gone not in source, gone
+assert 'queue-edit-toolbar-remove' in source and 'hideTrack(row, @"removed in Edit")' in source
+print('DJ Edit removal leaves other snackbars alone: PASS')
+
+# When the end of a track is looked at: few looks, one on time, none while paused, and a seek moves it.
+looks = r'''
+#import <Foundation/Foundation.h>
+#include <assert.h>
+@interface SPTPlayerState : NSObject
+@property BOOL isPaused;
+@property double at, duration, playbackSpeed;
+@property (readonly) double position;
+@property NSDate *since;
+@end
+static int reads;
+@implementation SPTPlayerState
+- (double)position { reads++; return self.at + (self.isPaused ? 0 : -self.since.timeIntervalSinceNow * self.playbackSpeed); }
+@end
+static SPTPlayerState *playing;
+static SPTPlayerState *SGPlayerState(void) { return playing; }
+static BOOL sDJActive = YES, sPickingSegment, sHandingOver;
+static BOOL isDJSession(SPTPlayerState *state) { return state != nil; }
+static BOOL needsHandOver(SPTPlayerState *state) { return !sHandingOver; }
+static double handedAt;
+static void handOver(void) { sHandingOver = YES; handedAt = playing.position; }
+static NSTimer *sHandOverTimer;
+static const NSTimeInterval kHandOverLead = 0.7;
+''' + function('scheduleHandOver') + r'''
+static void report(double at, double duration, double speed, BOOL paused) {
+    playing = [SPTPlayerState new];
+    playing.at = at; playing.duration = duration; playing.playbackSpeed = speed; playing.isPaused = paused; playing.since = [NSDate date];
+    sHandingOver = NO; handedAt = 0; reads = 0;
+    scheduleHandOver();
+}
+static void run(double seconds) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; }
+int main(void) { @autoreleasepool {
+    report(0, 4, 1, NO); run(4);
+    assert(handedAt >= 3.3 && handedAt < 3.8 && reads < 30);
+    report(0, 200, 1, NO); run(1); assert(!handedAt && reads <= 3);
+    report(198, 200, 1, NO); run(2); assert(handedAt >= 199.3 && handedAt < 199.8);   // a seek
+    report(0, 8, 2, NO); run(4); assert(handedAt >= 6.6 && handedAt < 7.6);           // twice the speed
+    report(0, 8, 1, NO); run(.1); playing.at = playing.position; playing.since = [NSDate date]; playing.playbackSpeed = 2;
+    run(4); assert(handedAt >= 6.6 && handedAt < 7.6);                                // made twice as fast, with no report
+    report(197, 200, 1, NO);
+    for (int i = 0; i < 30; i++) { run(.1); scheduleHandOver(); }                     // reports every 0.1 s
+    assert(handedAt >= 199.3 && handedAt < 199.8);
+    report(199.5, 200, 1, YES); run(1); assert(!handedAt && !sHandOverTimer);
+    sDJActive = NO; report(199.5, 200, 1, NO); assert(!sHandOverTimer);
+    puts("The look at a DJ track's end: PASS");
+} }
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / 'looks.m'; path.write_text(looks)
+    subprocess.run(['xcrun','clang','-fobjc-arc','-Werror','-Wno-unused-function','-framework','Foundation',str(path),'-o',str(Path(tmp)/'looks')],check=True)
+    subprocess.run([str(Path(tmp)/'looks')],check=True)

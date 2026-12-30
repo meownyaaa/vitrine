@@ -25,13 +25,31 @@ NSString *SGString(NSString *key);
 // What -arrayForKey: answers (an array as it is, else nil), kept like the switches; same rule for its writers.
 NSArray *SGArray(NSString *key);
 
-// The accessors keep what they read until the defaults change. An observer of NSUserDefaultsDidChangeNotification
-// that reads them calls this first, as observers are not called in a set order.
+// The accessors keep what they read until the defaults change. This drops it.
 void SGPrefsChanged(void);
+// Runs `changed` after every defaults write, on the thread that wrote. What the accessors kept is dropped before (not
+// for SGPrefsWriteUnmemoized), once for all who ask here; an NSUserDefaultsDidChangeNotification observer of one's own
+// would have to drop it again, as those are not called in a set order. Compare there, and hand to main without waiting
+// only what moved (AGENTS.md).
+void SGObservePrefs(void (^changed)(void));
 // Runs `write`, whose defaults writes go to keys the accessors never read (a counter, the last track), without
 // dropping what they keep: the change notification such a write posts, on this thread before it returns, is
 // passed over, as is any SGPrefsChanged() made inside. Nothing in `write` may change a key the accessors read.
 void SGPrefsWriteUnmemoized(void (^write)(void));
+
+// A yes or no that `ask` works out from several of the switches above ("is any of this page's on"), kept in `kept` until
+// the defaults change: for a hook that runs on every cell or layout of the app. `kept` starts zeroed. Main thread only.
+typedef struct {
+    NSUInteger generation;
+    BOOL yes;
+} SGPrefsAnswer;
+BOOL SGPrefsAnswered(SGPrefsAnswer *kept, BOOL (*ask)(void));
+
+// A list of things that each have settings of their own (a song, an audio output), oldest first under `key`: an entry is
+// a dictionary with the thing's name in it as "id". Keeping one again makes it the newest, past `limit` the oldest goes,
+// and nil forgets it. The accessors above never read such a key.
+NSDictionary *SGKeptFor(NSString *key, NSString *identifier);
+void SGKeepFor(NSString *key, NSString *identifier, NSDictionary *entry, NSUInteger limit);
 
 // Overrides of Spotify's remote-config flags, stored under SGFlagOverridePrefix + flag key;
 // nil keeps Spotify's value. Shared/Flags reads them, the All flags page and flag rows write them.
@@ -55,6 +73,12 @@ extern void (^SGRestartMayHaveChanged)(void);
 
 // Quits Spotify so the hooks read the switches afresh on the next launch; the writes reach cfprefsd first.
 void SGRestartSpotify(void);
+// The same, with `last` run once everything has saved: a reset, whose sweep a save after it would undo.
+void SGRestartSpotifyAfter(void (^last)(void));
+// Posted on main right before that exit, which sends no UIApplicationWillTerminateNotification, nor that Spotify leaves
+// the front. Whoever saves only at one of those saves at this too, and has it on disk when its observer returns (queue:nil);
+// what it writes to the defaults is seen to here.
+extern NSNotificationName const SGWillRestartNotification;
 
 // Whether a key of the mod's belongs to this install rather than to its user's choices: a token or session a
 // service handed this install, a counter, a timestamp, a cache, or the record of what it has already shown.

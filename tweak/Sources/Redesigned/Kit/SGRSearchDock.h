@@ -2,6 +2,13 @@
 
 void SGRSearchDockInstall(void);
 
+// For every field docked at the bottom, this class's and Search's own (Search/SearchHeader.x).
+// How far the keyboard, given in the window's coordinates, reaches over its safe area. A floating or split one takes no
+// room from the bottom, so it counts as none, and so does one that covers the whole of a small window.
+CGFloat SGRSearchKeyboardOverlap(UIWindow *window, CGRect keyboard);
+// Where the field rests without the keyboard: the tab bar's slot now, else the last one known, else where it would be.
+CGRect SGRSearchParkedSlot(UIWindow *window, CGRect last);
+
 // A reversible hint across both pull-to-search entry points. The old 8x
 // ramp reached full opacity after only five points of additional travel.
 static inline CGFloat SGRSearchPullHintAlpha(CGFloat progress) {
@@ -20,7 +27,6 @@ void SGRLayoutSearchPullHint(UIView *hint, UIImageView *glyph, UILabel *label, C
                   handoff:(void (^)(void))handoff;
 // Persistent local results pages share the tab bar search parking geometry.
 - (void)enablePlaylistKeyboardParkingForPage:(UIView *)page;
-- (void)enableSettingsKeyboardParkingForPage:(UIView *)page restoring:(BOOL)restoring;
 - (void)enableLibraryKeyboardParkingForPage:(UIView *)page restoring:(BOOL)restoring;
 // Local result pages can update their native viewport when the dock moves.
 @property(nonatomic, copy) void (^geometryChanged)(void);

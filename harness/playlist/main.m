@@ -5,6 +5,19 @@
 #import "../download-mock.h"
 #import "Redesigned/Kit/SGRActionRow.h"
 #import "Redesigned/Kit/SGRRestyle.h"
+#import "Core/SGPrefs.h"
+#import "Settings/SGModPage.h"
+#import "Redesigned/Playlist/Playlist.h"
+#import "Redesigned/Library/Library.h"
+
+// No download from the harness: Liked Songs' picture fails to come, so its drawn cover stays.
+@interface MockOffline : NSURLProtocol @end
+@implementation MockOffline
++ (BOOL)canInitWithRequest:(NSURLRequest *)request { return YES; }
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
+- (void)startLoading { [self.client URLProtocol:self didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil]]; }
+- (void)stopLoading {}
+@end
 
 #pragma mark - Spotify's classes, by name
 
@@ -12,9 +25,20 @@
 - (void)sgr_creatorFired;
 - (void)sgr_pillFired:(UIView *)pill;
 @end
+// `select`: how often Spotify's Select chip was fired, and whether the sheet was still up.
+static NSInteger sg_selectFired;
+static BOOL sg_selectUnderSheet;
+static void check(BOOL ok, NSString *what) { NSLog(@"[harness] %@ %@", ok ? @"PASS" : @"FAIL", what); }
+
 @implementation _TtC35ListUXPlatform_FreeTierPlaylistImpl17FTPViewController
 - (void)sgr_creatorFired { NSLog(@"[harness] the creator line opened the playlist's owner"); }
-- (void)sgr_pillFired:(UIView *)pill { NSLog(@"[harness] the sheet fired Spotify's %@ pill", pill.accessibilityLabel); }
+- (void)sgr_pillFired:(UIView *)pill {
+    NSLog(@"[harness] the sheet fired Spotify's %@ pill", pill.accessibilityLabel);
+    if (![pill.accessibilityIdentifier isEqualToString:@"PlaylistCuration.SelectButton"]) return;
+    sg_selectFired++;
+    ((UIControl *)pill).selected = !((UIControl *)pill).selected;
+    sg_selectUnderSheet = self.presentedViewController != nil;
+}
 @end
 
 @interface _TtC35ListUXPlatform_FreeTierPlaylistImpl32FTPTouchCancellingCollectionView : UIScrollView @end
@@ -138,6 +162,58 @@
 }
 @end
 
+// Spotify 9.2.10's row of chips (dr-t1.txt: DefaultToolbarElementUI, a collection view that builds only the chips in
+// its width). `select` on the launch line puts it in place of 9.1.90's row, with Select past the page's edge.
+@interface _TtC42ListUXPlatformConsumers_DefaultToolbarImpl23DefaultToolbarElementUI : UIView @end
+@implementation _TtC42ListUXPlatformConsumers_DefaultToolbarImpl23DefaultToolbarElementUI @end
+@interface _TtC21Reprise_ActionsBarKit28ActionsBarChipCollectionView : UICollectionView <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout>
+@property (nonatomic, copy) NSArray<NSArray<NSString *> *> *chips;
+@property (nonatomic, weak) id target;
+@end
+@implementation _TtC21Reprise_ActionsBarKit28ActionsBarChipCollectionView
+- (NSInteger)collectionView:(UICollectionView *)row numberOfItemsInSection:(NSInteger)section { return self.chips.count; }
+- (CGSize)collectionView:(UICollectionView *)row layout:(UICollectionViewLayout *)layout sizeForItemAtIndexPath:(NSIndexPath *)path {
+    return CGSizeMake(90, 32);
+}
+- (UICollectionViewCell *)collectionView:(UICollectionView *)row cellForItemAtIndexPath:(NSIndexPath *)path {
+    UICollectionViewCell *cell = [row dequeueReusableCellWithReuseIdentifier:@"chip" forIndexPath:path];
+    NSArray<NSString *> *chip = self.chips[path.item];
+    UIButton *button = [[UIButton alloc] initWithFrame:cell.bounds];
+    button.accessibilityIdentifier = chip[1];
+    button.accessibilityLabel = [chip[0] stringByAppendingString:@" items"];
+    [button addTarget:self.target action:@selector(sgr_pillFired:) forControlEvents:UIControlEventTouchUpInside];
+    SPTEncoreIconView *icon = [[SPTEncoreIconView alloc] initWithFrame:CGRectMake(12, 8, 16, 16)];
+    MockEncoreIcon *glyph = [MockEncoreIcon new];
+    glyph.name = chip[2];
+    icon->icon = glyph;
+    [button addSubview:icon];
+    UILabel *word = [[UILabel alloc] initWithFrame:CGRectMake(36, 8, 50, 16)];
+    word.text = chip[0];
+    [button addSubview:word];
+    [cell.contentView addSubview:button];
+    return cell;
+}
+@end
+
+static UIView *chipRow(UIView *cell, id target) {
+    UIView *toolbar = [[_TtC42ListUXPlatformConsumers_DefaultToolbarImpl23DefaultToolbarElementUI alloc] initWithFrame:cell.bounds];
+    [cell addSubview:toolbar];
+    UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
+    layout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
+    layout.minimumLineSpacing = 8;
+    _TtC21Reprise_ActionsBarKit28ActionsBarChipCollectionView *row = [[_TtC21Reprise_ActionsBarKit28ActionsBarChipCollectionView alloc]
+        initWithFrame:CGRectMake(0, 8, cell.bounds.size.width, 32) collectionViewLayout:layout];
+    row.target = target;
+    row.chips = @[@[@"Add", @"PlaylistCuration.AddButton", @"plus"], @[@"Video", @"", @"video"], @[@"Edit", @"", @"edit"],
+                  @[@"Sort", @"", @"sortDown"], @[@"Mix", @"ListPlatform.ToolbarActions.MixButton", @"mix"],
+                  @[@"Select", @"PlaylistCuration.SelectButton", @"select"]];
+    row.dataSource = row;
+    row.delegate = row;
+    [row registerClass:UICollectionViewCell.class forCellWithReuseIdentifier:@"chip"];
+    [toolbar addSubview:row];
+    return toolbar;
+}
+
 // The plain UIView Liked Songs' shuffle stack sits in: its own pass puts the stack back where Spotify's
 // constraints want it, on the right of the row, which is what made the shuffle flash there on the phone.
 @interface MockRightHost : UIView @end
@@ -228,7 +304,7 @@ static UIView *actionButton(UIView *row, CGRect frame, NSString *identifier, NSS
     return action;
 }
 
-// The label of the trailing button or its Add counterpart in the separate-controls row.
+// The label of the row's trailing button, Add's place.
 static NSString *trailingLabel(UIView *root) {
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
     while (stack.count) {
@@ -270,24 +346,26 @@ static NSString *creatorPictureState(UIView *root) {
 // more in the row, the play button 80x48 with its 48pt disc at x=16, and LiquidGlass.gradientContainer, the
 // scrim Spotify fades in as the page scrolls. `liked` on the launch line builds it; at 3 s it is scrolled.
 static void buildLikedSongs(UIViewController *page, CGFloat W) {
+    // The room PlaylistLiked.x adds to Spotify's header height on a 402pt screen.
+    const CGFloat room = 215;
     UIViewController *headerVC = [SPTFreeTierPlaylistEncoreHeaderViewController new];
     [page addChildViewController:headerVC];
     UIView *header = headerVC.view;
-    header.frame = CGRectMake(0, -72, W, 310);
+    header.frame = CGRectMake(0, -72, W, 310 + room);
     header.accessibilityIdentifier = @"PL.Header";
     header.backgroundColor = UIColor.clearColor;
     [page.view addSubview:header];
     [headerVC didMoveToParentViewController:page];
 
-    UIView *headerLayout = box(header, UIView.class, CGRectMake(0, 72, W, 238), nil);
+    UIView *headerLayout = box(header, UIView.class, CGRectMake(0, 72, W, 238 + room), nil);
     UIView *clipping = box(headerLayout, UIView.class, headerLayout.bounds, @"_clippingView");
     UIView *background = box(clipping, UIView.class, clipping.bounds, @"_backgroundViewContainer");
     UIView *wash = box(background, UIView.class, background.bounds, nil);
     UIView *gradient = box(wash, _TtC19LegacyUI_ECMCoreKit13GradientView.class, wash.bounds, nil);
     gradient.backgroundColor = [UIColor colorWithRed:0.25 green:0.2 blue:0.7 alpha:1];
     UIView *safeArea = box(clipping, UIView.class, clipping.bounds, @"_safeAreaView");
-    UIView *contentContainer = box(safeArea, UIView.class, CGRectMake(0, -72, W, 310), @"_headerContentContainer");
-    UIView *contentView = box(contentContainer, UIView.class, CGRectMake(0, 72, W, 238), @"_contentViewContainer");
+    UIView *contentContainer = box(safeArea, UIView.class, CGRectMake(0, -72, W, 310 + room), @"_headerContentContainer");
+    UIView *contentView = box(contentContainer, UIView.class, CGRectMake(0, 72, W, 238 + room), @"_contentViewContainer");
     UIView *layout = box(contentView, _TtC28EncoreConsumerMobile_BaseKit19HeaderContentLayout.class, contentView.bounds, nil);
 
     UIView *slot = box(layout, _TtC19LegacyUI_ECMCoreKit19AutoLayoutStackView.class, CGRectMake(178.33, 68, 45.33, 45.33), nil);
@@ -296,7 +374,7 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
     // Loading, the block sits above the icon's slot (so the slot is the lowest child) and moves down after.
     UIView *block = box(layout, UIView.class, CGRectMake(0, 20, 386, 108.67), nil);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        block.frame = CGRectMake(0, 129.33, 386, 108.67);
+        block.frame = CGRectMake(0, 129.33 + room, 386, 108.67);
         [layout setNeedsLayout];
         [layout layoutIfNeeded];
         __block NSUInteger infos = 0;
@@ -346,7 +424,7 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
     box(scrim, UIView.class, scrim.bounds, @"LiquidGlass.GradientView").backgroundColor = [UIColor colorWithRed:0.25 green:0.3 blue:0.9 alpha:1];
 
     UIView *foreground = box(headerLayout, UIView.class, headerLayout.bounds, @"_foregroundViewContainer");
-    UIView *playButton = box(foreground, _TtC28EncoreConsumerMobile_BaseKit14PlayButtonView.class, CGRectMake(322, 182, 80, 48), @"header-play-button");
+    UIView *playButton = box(foreground, _TtC28EncoreConsumerMobile_BaseKit14PlayButtonView.class, CGRectMake(322, 182 + room, 80, 48), @"header-play-button");
     UIControl *condensed = (UIControl *)box(playButton, MockCondensedButton.class, CGRectMake(16, 0, 48, 48), nil);
     condensed.accessibilityLabel = @"Shuffle Play";
     UIImageView *disc = [[UIImageView alloc] initWithFrame:condensed.bounds];
@@ -502,6 +580,12 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
         pillX += width + 8;
     }
 
+    BOOL chipsRow = [NSProcessInfo.processInfo.arguments containsObject:@"select"];
+    if (chipsRow) {
+        [toolbar removeFromSuperview];
+        chipRow(curation, page);
+    }
+
     // `rebuilt` on the launch line: Spotify rebuilds the header's cells before the sheet opens. The row the
     // page was handed leaves the window and a new one takes its place in a cell the redesign's hook never
     // sees, so the sheet has to read Mix off the new row: the log has to say "Mix (rebuilt)".
@@ -543,7 +627,26 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
         });
     }
 
+    // `settings` shows the redesign's Library page, with the cards of its Liked Songs colors row.
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"settings"]) {
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:SGRLibrarySettingsPage()];
+        self.window.rootViewController = nav;
+        [self.window makeKeyAndVisible];
+        return YES;
+    }
+
     if ([NSProcessInfo.processInfo.arguments containsObject:@"liked"]) {
+        // `-spotifyglass.redesign.liked.colors <n>` picks the colors; `change` picks Ocean at 8 s with the page open,
+        // as the settings row does, to see the header take it.
+        [NSURLProtocol registerClass:MockOffline.class];
+        if ([NSProcessInfo.processInfo.arguments containsObject:@"change"]) {
+            SGSetInt(SGRKeyLikedColors, 0);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                SGSetInt(SGRKeyLikedColors, 2);
+                SGRLikedSongsCoverChanged();
+                NSLog(@"[harness] liked: colors changed to 2");
+            });
+        }
         buildLikedSongs(page, W);
         [self.window makeKeyAndVisible];
         return YES;
@@ -803,11 +906,11 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
             sgh_downloadButton.enabled = YES;
             setAddTo(1);
             [(id)headerVC update];
-            NSCAssert(download.window && [trailingLabel(page.view) isEqualToString:@"Remove from Your Library"],
+            NSCAssert(!download.hidden && [trailingLabel(page.view) isEqualToString:@"Remove from Your Library"],
                       @"Saving must update Add and keep Download");
             sgh_downloadButton.enabled = NO;
             [(id)headerVC update];
-            NSCAssert(!download.window && [trailingLabel(page.view) isEqualToString:@"Remove from Your Library"],
+            NSCAssert(download.hidden && [trailingLabel(page.view) isEqualToString:@"Remove from Your Library"],
                       @"The centered row must keep Add when Spotify disables Download");
             NSLog(@"[harness] PASS: separate playlist controls, native action forwarding and disabled download fallback");
         });
@@ -888,7 +991,8 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIControl *pinnedMore = nil;
         for (UIView *sub in page.view.subviews) {
-            if ([NSStringFromClass(sub.class) isEqualToString:@"SGRMirrorButton"]) pinnedMore = (UIControl *)sub;
+            // Sort is pinned beside it.
+            if ([NSStringFromClass(sub.class) isEqualToString:@"SGRMirrorButton"] && [sub.accessibilityLabel isEqualToString:@"More options"]) pinnedMore = (UIControl *)sub;
         }
         [pinnedMore sendActionsForControlEvents:UIControlEventTouchDown];
         [pinnedMore sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -907,6 +1011,37 @@ static void buildLikedSongs(UIViewController *page, CGFloat W) {
             NSLog(@"[harness] the sheet's header is %@ %.0fpt: %@ (handover %d)",
                   block ? NSStringFromClass(block.class) : @"MISSING", block.bounds.size.height,
                   [rows componentsJoinedByString:@", "], handover);
+            UIControl *select = nil;
+            for (UIView *row in block.subviews) {
+                if (!row.hidden && [row.accessibilityLabel isEqualToString:@"Select"]) select = (UIControl *)row;
+            }
+            // Only where Spotify gives the chip and its row is closed: Glass playlist chips keeps the row, and 9.1.90's has no Select.
+            BOOL shown = [NSUserDefaults.standardUserDefaults boolForKey:@"spotifyglass.redesign.playlist.glassChips"];
+            check((select != nil) == (chipsRow && !shown), select ? @"Select is on the sheet" : @"Select is not on the sheet");
+            if (chipsRow) {
+                check(!select.selected, @"Select is not checked while the mode is off");
+                [select sendActionsForControlEvents:UIControlEventTouchUpInside];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    check(sg_selectFired == (shown ? 0 : 1), [NSString stringWithFormat:@"Spotify's Select fired %ld times", (long)sg_selectFired]);
+                    if (!select) return;
+                    check(!sg_selectUnderSheet, @"it fired once the sheet had gone");
+                    // In the mode with no song picked, the row is the way out, and says that the mode is on.
+                    [pinnedMore sendActionsForControlEvents:UIControlEventTouchDown];
+                    [pinnedMore sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    _TtC24ContextMenu_InternalImpl25ContextMenuViewController *again =
+                        [_TtC24ContextMenu_InternalImpl25ContextMenuViewController new];
+                    [page presentViewController:again animated:NO completion:^{
+                        [again.view setNeedsLayout];
+                        [again.view layoutIfNeeded];
+                        UIControl *on = nil;
+                        for (UIView *row in again.table.tableHeaderView.subviews) {
+                            if (!row.hidden && [row.accessibilityLabel isEqualToString:@"Select"]) on = (UIControl *)row;
+                        }
+                        check(on.selected, @"Select is checked while the mode is on");
+                    }];
+                });
+                return;
+            }
             for (UIView *row in block.subviews) {
                 if (!row.hidden) [(UIControl *)row sendActionsForControlEvents:UIControlEventTouchUpInside];
             }

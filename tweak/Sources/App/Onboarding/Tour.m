@@ -27,6 +27,10 @@ static char kPaneKey;
 }
 @end
 
+static UIFont *tourFont(CGFloat size, UIFontWeight weight) {
+    return [UIFontMetrics.defaultMetrics scaledFontForFont:[UIFont systemFontOfSize:size weight:weight]];
+}
+
 UIButton *SGOnboardingButton(NSString *title) {
     UIButtonConfiguration *config;
     if (@available(iOS 26.0, *)) config = [UIButtonConfiguration prominentGlassButtonConfiguration];
@@ -35,7 +39,7 @@ UIButton *SGOnboardingButton(NSString *title) {
     config.baseBackgroundColor = SGGreen();
     config.baseForegroundColor = SGOnAccent();
     config.contentInsets = NSDirectionalEdgeInsetsMake(15, 20, 15, 20);
-    config.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]}];
+    config.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{NSFontAttributeName: tourFont(17, UIFontWeightSemibold)}];
     UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:nil];
     button.translatesAutoresizingMaskIntoConstraints = NO;
     return button;
@@ -52,11 +56,12 @@ static UIStackView *cardRow(NSString *symbol, NSString *title, NSString *subtitl
 
     UILabel *name = [UILabel new];
     name.text = title;
-    name.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    name.font = tourFont(17, UIFontWeightSemibold);
     name.textColor = UIColor.whiteColor;
+    name.numberOfLines = 0;
     UILabel *line = [UILabel new];
     line.text = subtitle;
-    line.font = [UIFont systemFontOfSize:13];
+    line.font = tourFont(13, UIFontWeightRegular);
     line.textColor = SGGrey();
     line.numberOfLines = 0;
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[name, line]];
@@ -128,7 +133,7 @@ static UIView *tipsCard(NSArray<UIView *> *rows) {
     self.clipsToBounds = YES;
     self.layer.cornerRadius = kCardRadius;
     self.layer.cornerCurve = kCACornerCurveContinuous;
-    self.layer.borderColor = SGGreen().CGColor;
+    self.layer.borderColor = SGAccentMark().CGColor;
     [self addSubview:_glass];
     [self addSubview:row];
     [NSLayoutConstraint activateConstraints:@[
@@ -164,7 +169,7 @@ static UIView *tipsCard(NSArray<UIView *> *rows) {
     [super setSelected:selected];
     _check.image = [UIImage systemImageNamed:selected ? @"checkmark.circle.fill" : @"circle"
                            withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightRegular]];
-    _check.tintColor = selected ? SGGreen() : SGGrey();
+    _check.tintColor = selected ? SGAccentMark() : SGGrey();
     self.layer.borderWidth = selected && !_sharedGlass ? 2 : 0;
     if (_check) self.accessibilityTraits = UIAccessibilityTraitButton | (selected ? UIAccessibilityTraitSelected : 0);
 }
@@ -336,7 +341,7 @@ static const CGFloat kLogoRadius = 22;
 @end
 
 static UIStackView *noteLine(UIImageView *icon, UILabel *text) {
-    text.font = [UIFont systemFontOfSize:13];
+    text.font = tourFont(13, UIFontWeightRegular);
     text.textColor = SGGrey();
     text.numberOfLines = 0;
     [text setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
@@ -371,6 +376,7 @@ static BOOL adFree(void) {
     UILabel *_noteText;
     UIButton *_report;
     UIButton *_primary;
+    UIButton *_leave;   // Skip on the first run, Close on a replay
     NSArray<UIView *> *_page;   // what comes in under the logo, in order
     BOOL _landed;
 }
@@ -392,8 +398,8 @@ static BOOL adFree(void) {
 
     UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
     config.contentInsets = NSDirectionalEdgeInsetsMake(4, 32, 4, 0);
-    config.baseForegroundColor = SGGreen();
-    config.attributedTitle = [[NSAttributedString alloc] initWithString:@"Report a bug" attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]}];
+    config.baseForegroundColor = SGAccentMark();
+    config.attributedTitle = [[NSAttributedString alloc] initWithString:SGL(@"Report a bug") attributes:@{NSFontAttributeName: tourFont(13, UIFontWeightSemibold)}];
     _report = [UIButton buttonWithConfiguration:config primaryAction:[UIAction actionWithHandler:^(UIAction *action) {
         SGOpenURL([SGRepoURL stringByAppendingString:@"/issues"]);
     }]];
@@ -419,7 +425,7 @@ static BOOL adFree(void) {
     } else {
         _noteIcon.image = [UIImage systemImageNamed:@"info.circle.fill"];
         _noteIcon.tintColor = SGGrey();
-        _noteText.text = @"Apple Music style lyrics, the redesigned player and the glass tab bar come with the redesign only.";
+        _noteText.text = SGL(@"Apple Music style lyrics, the redesigned player and the glass tab bar come with the redesign only.");
     }
     _report.hidden = !untested || !SGRepoURL;
     _note.hidden = _redesigned.selected && !untested;
@@ -427,26 +433,35 @@ static BOOL adFree(void) {
     [_column setCustomSpacing:_note.hidden ? 32 : 12 afterView:_legacy];
     // The tips of the picked look: Split Tabs is the redesign's bar's, and the lyrics preview the redesign's page's.
     _splitTip.hidden = !_redesigned.selected;
-    _lyricsTip.text = [(_redesigned.selected ? @"A live preview of the look, the sources in order, and lyrics even where Spotify has none."
-                                             : @"The sources in order, and lyrics even where Spotify has none.")
-                       stringByAppendingString:@"\nMod Settings > Lyrics"];
+    _lyricsTip.text = [SGL(_redesigned.selected ? @"A live preview of the look, the sources in order, and lyrics even where Spotify has none."
+                                                 : @"The sources in order, and lyrics even where Spotify has none.")
+                       stringByAppendingString:[@"\n" stringByAppendingString:settingsPath(@[@"Lyrics"])]];
+}
+
+// "Vitrine settings > Page > Row", in the app language.
+static NSString *settingsPath(NSArray<NSString *> *names) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithObject:SGL(@"Vitrine settings")];
+    for (NSString *name in names) [parts addObject:SGL(name)];
+    return [parts componentsJoinedByString:@" > "];
 }
 
 // What people miss in Mod Settings, as pointers only: the tour has no way into a page but holding Home.
 - (UIView *)tipsView {
-    UIStackView *split = cardRow(@"rectangle.split.2x1", @"Split Tabs",
-                                 @"Any tab, Queue for one, on a bar of its own at the trailing end.\nMod Settings > Tab bar > Split Tabs", nil);
+    UIStackView *split = cardRow(@"rectangle.split.2x1", SGL(@"Split tabs"),
+                                 [NSString stringWithFormat:@"%@\n%@", SGL(@"Any tab, Queue for one, on a bar of its own at the trailing end."),
+                                                            settingsPath(@[@"Tab bar & mini player", @"Split tabs"])], nil);
     _splitTip = split;
-    UIStackView *lyrics = cardRow(@"quote.bubble", @"Lyrics", @"", nil);
+    UIStackView *lyrics = cardRow(@"quote.bubble", SGL(@"Lyrics"), @"", nil);
     // The row's text stack is its last arranged view, the gray line that stack's; updateNote writes the look's.
     _lyricsTip = (UILabel *)((UIStackView *)lyrics.arrangedSubviews.lastObject).arrangedSubviews.lastObject;
     BOOL liveActivity = NO;
     if (@available(iOS 17.0, *)) liveActivity = YES;
-    UIStackView *airPods = cardRow(@"airpods.pro", liveActivity ? @"AirPods gestures, Live Activity" : @"AirPods gestures",
-                                   liveActivity ? @"Nod twice or shake your head to control the music, with a chime; and the track on the "
-                                                  @"lock screen. Either look.\nMod Settings > AirPods gestures, Live Activity"
-                                                : @"Nod twice or shake your head to control the music, with a chime. Either look."
-                                                  @"\nMod Settings > AirPods gestures", nil);
+    NSString *gestures = SGL(liveActivity ? @"Nod twice or shake your head to control the music, with a chime; and the track on the lock screen. Either look."
+                                          : @"Nod twice or shake your head to control the music, with a chime. Either look.");
+    NSString *where = settingsPath(@[@"AirPods gestures"]);
+    if (liveActivity) where = [where stringByAppendingFormat:@", %@", SGL(@"Live Activity")];
+    UIStackView *airPods = cardRow(@"airpodspro", liveActivity ? [NSString stringWithFormat:@"%@, %@", SGL(@"AirPods gestures"), SGL(@"Live Activity")] : SGL(@"AirPods gestures"),
+                                   [NSString stringWithFormat:@"%@\n%@", gestures, where], nil);
     return tipsCard(@[split, lyrics, airPods]);
 }
 
@@ -462,18 +477,18 @@ static BOOL adFree(void) {
 
     BOOL glass = SGRedesignAvailable();
     UILabel *heading = [UILabel new];
-    heading.text = @"Pick your look.";
-    heading.font = [UIFont systemFontOfSize:30 weight:UIFontWeightBold];
+    heading.text = SGL(@"Pick your look.");
+    heading.font = tourFont(30, UIFontWeightBold);
     heading.textColor = UIColor.whiteColor;
     heading.numberOfLines = 0;
 
-    NSString *redesign = glass ? @"Looks like Apple Music. Better lyrics, Live Activity."
-                               : [NSString stringWithFormat:@"Looks like Apple Music. Untested on iOS %@.", UIDevice.currentDevice.systemVersion];
-    _redesigned = [[SGLookCard alloc] initWithSymbol:@"sparkles" title:@"Redesigned" subtitle:redesign];
-    _legacy = [[SGLookCard alloc] initWithSymbol:@"slider.horizontal.3" title:@"Legacy" subtitle:@"More options, still looks like Spotify."];
+    NSString *redesign = glass ? SGL(@"Looks like Apple Music. Better lyrics, Live Activity.")
+                               : [NSString stringWithFormat:SGL(@"Looks like Apple Music. Untested on iOS %@."), UIDevice.currentDevice.systemVersion];
+    _redesigned = [[SGLookCard alloc] initWithSymbol:@"sparkles" title:SGL(@"Redesigned") subtitle:redesign];
+    _legacy = [[SGLookCard alloc] initWithSymbol:@"slider.horizontal.3" title:SGL(@"Spotify's look") subtitle:SGL(@"More options, still looks like Spotify.")];
     for (SGLookCard *card in @[_redesigned, _legacy]) [card addTarget:self action:@selector(picked:) forControlEvents:UIControlEventTouchUpInside];
     // The first launch offers the redesign where it is at home; below iOS 26 it waits to be asked for.
-    // The tour again from the Mod page shows the stored look.
+    // The tour again from the About page shows the stored look.
     BOOL redesigned = SGFlag(SGKeyOnboardingSeen, NO) ? SGRedesignedUIStored() : glass;
     _redesigned.selected = redesigned;
     _legacy.selected = !redesigned;
@@ -483,16 +498,16 @@ static BOOL adFree(void) {
     if (!glass) {
         BOOL supported = SGLegacyGlassAvailable();
         _legacyGlass = [UISwitch new];
-        _legacyGlass.onTintColor = SGGreen();
+        _legacyGlass.onTintColor = SGAccentFill();
         // On a replay the switch shows what is stored (off unless set), so Finish changes nothing by itself.
         _legacyGlass.on = supported && SGFlag(SGKeyLegacyGlass, !SGFlag(SGKeyOnboardingSeen, NO));
         _legacyGlass.enabled = supported;
-        NSString *subtitle = supported ? @"Liquid Glass styling on older iOS versions." : @"Unavailable on this device. Plain blur will be used.";
-        _legacyGlassCard = [[SGLookCard alloc] initWithSymbol:@"drop.fill" title:@"Liquid Glass" subtitle:subtitle accessory:_legacyGlass];
+        NSString *subtitle = supported ? SGL(@"Liquid Glass styling on older iOS versions.") : SGL(@"Unavailable on this device. Plain blur will be used.");
+        _legacyGlassCard = [[SGLookCard alloc] initWithSymbol:@"drop.fill" title:SGL(@"Liquid Glass") subtitle:subtitle accessory:_legacyGlass];
         _legacyGlassCard.isAccessibilityElement = YES;
-        _legacyGlassCard.accessibilityLabel = @"Liquid Glass";
+        _legacyGlassCard.accessibilityLabel = SGL(@"Liquid Glass");
         _legacyGlassCard.accessibilityHint = subtitle;
-        _legacyGlassCard.accessibilityValue = _legacyGlass.on ? @"On" : @"Off";
+        _legacyGlassCard.accessibilityValue = SGL(_legacyGlass.on ? @"On" : @"Off");
         _legacyGlassCard.enabled = supported;
         if (@available(iOS 17.0, *)) _legacyGlassCard.accessibilityTraits = UIAccessibilityTraitToggleButton;
         else _legacyGlassCard.accessibilityTraits = UIAccessibilityTraitButton;
@@ -518,51 +533,52 @@ static BOOL adFree(void) {
     // Spotify without its ads: one switch for Hide ads, Hide upsells and Spoof Premium. Off leaves each as it
     // is; the tour again shows on only while all three are.
     _ads = [UISwitch new];
-    _ads.onTintColor = SGGreen();
+    _ads.onTintColor = SGAccentFill();
     _ads.on = adFree();
-    _adsCard = [[SGLookCard alloc] initWithSymbol:@"speaker.slash" title:@"No ads"
-                                         subtitle:@"No ads, no Premium upsells, and Premium spoofed." accessory:_ads];
+    _adsCard = [[SGLookCard alloc] initWithSymbol:@"speaker.slash" title:SGL(@"No ads")
+                                         subtitle:SGL(@"No ads, no Premium offers, and Premium spoofed.") accessory:_ads];
     [_adsCard addTarget:self action:@selector(toggleAds) forControlEvents:UIControlEventTouchUpInside];
     _adsCard.isAccessibilityElement = YES;
-    _adsCard.accessibilityLabel = @"No ads";
-    _adsCard.accessibilityHint = @"No ads, no Premium upsells, and Premium spoofed.";
-    _adsCard.accessibilityValue = _ads.on ? @"On" : @"Off";
+    _adsCard.accessibilityLabel = SGL(@"No ads");
+    _adsCard.accessibilityHint = SGL(@"No ads, no Premium offers, and Premium spoofed.");
+    _adsCard.accessibilityValue = SGL(_ads.on ? @"On" : @"Off");
     if (@available(iOS 17.0, *)) _adsCard.accessibilityTraits = UIAccessibilityTraitToggleButton;
     else _adsCard.accessibilityTraits = UIAccessibilityTraitButton;
     UILabel *adsText = [UILabel new];
-    adsText.text = @"Three switches of Premium, ads & privacy, applied at the restart; off leaves each as it is. Spoof Premium is "
+    adsText.text = SGL(@"Three switches of Premium, ads & privacy, applied at the restart; off leaves each as it is. Spoof Premium is "
                    @"untested and can end in a forced logout; a Premium account gains nothing from it. Offline, audio quality and "
-                   @"sessions stay the server's.";
+                   @"sessions stay the server's.");
     UIStackView *adsNote = noteLine(SGSymbolView(@"info.circle.fill", 15, UIImageSymbolWeightSemibold, 22), adsText);
     adsNote.arrangedSubviews.firstObject.tintColor = SGGrey();
     adsNote.layoutMargins = UIEdgeInsetsMake(4, 4, 0, 4);
     adsNote.layoutMarginsRelativeArrangement = YES;
 
     _sponsorBlock = [UISwitch new];
-    _sponsorBlock.onTintColor = SGGreen();
+    _sponsorBlock.onTintColor = SGAccentFill();
     _sponsorBlock.on = SGHidden(SGKeySponsorBlockEnabled);
-    _sponsorBlockCard = [[SGLookCard alloc] initWithSymbol:@"shield.lefthalf.filled" title:@"SponsorBlock"
-                                                  subtitle:@"Skip sponsored segments and filler in podcasts." accessory:_sponsorBlock];
+    _sponsorBlockCard = [[SGLookCard alloc] initWithSymbol:@"shield.lefthalf.filled" title:SGL(@"SponsorBlock")
+                                                  subtitle:SGL(@"Skip sponsored segments and filler in podcasts.") accessory:_sponsorBlock];
     [_sponsorBlockCard addTarget:self action:@selector(toggleSponsorBlock) forControlEvents:UIControlEventTouchUpInside];
     _sponsorBlockCard.isAccessibilityElement = YES;
     _sponsorBlockCard.accessibilityLabel = @"SponsorBlock";
-    _sponsorBlockCard.accessibilityHint = @"Skip sponsored segments and filler in podcasts.";
-    _sponsorBlockCard.accessibilityValue = _sponsorBlock.on ? @"On" : @"Off";
+    _sponsorBlockCard.accessibilityHint = SGL(@"Skip sponsored segments and filler in podcasts.");
+    _sponsorBlockCard.accessibilityValue = SGL(_sponsorBlock.on ? @"On" : @"Off");
     if (@available(iOS 17.0, *)) _sponsorBlockCard.accessibilityTraits = UIAccessibilityTraitToggleButton;
     else _sponsorBlockCard.accessibilityTraits = UIAccessibilityTraitButton;
     UILabel *sponsorBlockText = [UILabel new];
-    sponsorBlockText.text = @"Skips segments submitted by listeners to sponsor.ajay.app, with an Undo banner after each skip. "
+    sponsorBlockText.text = SGL(@"Skips segments submitted by listeners to sponsor.ajay.app, with an Undo banner after each skip. "
                             @"Newer or less common episodes may not be marked yet. "
-                            @"Categories and behavior live in Mod Settings > Premium, ads & privacy.";
+                            @"Categories and behavior live in Vitrine settings > Podcasts.");
     UIStackView *sponsorBlockNote = noteLine(SGSymbolView(@"info.circle.fill", 15, UIImageSymbolWeightSemibold, 22), sponsorBlockText);
     sponsorBlockNote.arrangedSubviews.firstObject.tintColor = SGGrey();
     sponsorBlockNote.layoutMargins = UIEdgeInsetsMake(4, 4, 0, 4);
     sponsorBlockNote.layoutMarginsRelativeArrangement = YES;
 
     UILabel *tipsHeading = [UILabel new];
-    tipsHeading.text = @"Easy to miss";
-    tipsHeading.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    tipsHeading.text = SGL(@"Easy to miss");
+    tipsHeading.font = tourFont(17, UIFontWeightSemibold);
     tipsHeading.textColor = UIColor.whiteColor;
+    tipsHeading.numberOfLines = 0;
     UIView *tips = [self tipsView];
 
     UIView *redesignGroup = _redesigned;
@@ -579,7 +595,7 @@ static BOOL adFree(void) {
         _redesignGroupGlass.clipsToBounds = YES;
         _redesignGroupGlass.layer.cornerRadius = kCardRadius;
         _redesignGroupGlass.layer.cornerCurve = kCACornerCurveContinuous;
-        _redesignGroupGlass.layer.borderColor = SGGreen().CGColor;
+        _redesignGroupGlass.layer.borderColor = SGAccentMark().CGColor;
         _redesignGroupGlass.layer.borderWidth = redesigned ? 2 : 0;
         group.translatesAutoresizingMaskIntoConstraints = NO;
         [_redesignGroupGlass addSubview:group];
@@ -610,16 +626,32 @@ static BOOL adFree(void) {
     [scroll addSubview:column];
     [self.view addSubview:scroll];
 
-    _primary = SGOnboardingButton(@"Start listening");
+    _primary = SGOnboardingButton(SGL(@"Start listening"));
     [_primary addTarget:self action:@selector(finish) forControlEvents:UIControlEventTouchUpInside];
     UILabel *footer = [UILabel new];
-    footer.text = @"Hold Home to open settings.";
-    footer.font = [UIFont systemFontOfSize:13];
+    footer.text = SGL(@"Hold Home to open settings.");
+    footer.font = tourFont(13, UIFontWeightRegular);
     footer.textColor = SGGrey();
     footer.textAlignment = NSTextAlignmentCenter;
+    footer.numberOfLines = 0;
     footer.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_primary];
     [self.view addSubview:footer];
+
+    // Onboarding can always be left: nothing on the page is applied, so no restart. Over the scroll view's top
+    // inset, in glass, so what scrolls under it stays legible.
+    UIButtonConfiguration *leave;
+    if (@available(iOS 26.0, *)) leave = [UIButtonConfiguration glassButtonConfiguration];
+    else leave = [UIButtonConfiguration grayButtonConfiguration];
+    leave.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    leave.baseForegroundColor = UIColor.whiteColor;
+    leave.contentInsets = NSDirectionalEdgeInsetsMake(10, 16, 10, 16);
+    leave.attributedTitle = [[NSAttributedString alloc] initWithString:SGL(SGFlag(SGKeyOnboardingSeen, NO) ? @"Close" : @"Skip")
+                                                            attributes:@{NSFontAttributeName: tourFont(15, UIFontWeightSemibold)}];
+    _leave = [UIButton buttonWithConfiguration:leave primaryAction:nil];
+    [_leave addTarget:self action:@selector(leaveTour) forControlEvents:UIControlEventTouchUpInside];
+    _leave.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_leave];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     UILayoutGuide *frame = scroll.frameLayoutGuide, *content = scroll.contentLayoutGuide;
@@ -644,6 +676,9 @@ static BOOL adFree(void) {
         [footer.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:kMargin],
         [footer.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-kMargin],
         [footer.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8],
+        [_leave.topAnchor constraintEqualToAnchor:safe.topAnchor constant:4],
+        [_leave.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [_leave.heightAnchor constraintGreaterThanOrEqualToConstant:44],
     ]];
     [self refresh];
 
@@ -675,7 +710,21 @@ static BOOL adFree(void) {
     }];
 }
 
+// Stores only that the tour was seen.
+- (void)leaveTour {
+    SGSetEnabled(SGKeyOnboardingSeen, YES);
+    [self dismissViewControllerAnimated:YES completion:^{ SGShowSigningFixIfPending(); }];
+}
+
+- (BOOL)accessibilityPerformEscape {
+    [self leaveTour];
+    return YES;
+}
+
 - (void)picked:(SGLookCard *)card {
+    // A stack counts each `hidden` its rows are given in an animation, the same one again too, so after a few taps on the
+    // picked card the other's did not show its note.
+    if (card.selected) return;
     _redesigned.selected = card == _redesigned;
     _legacy.selected = card == _legacy;
     [self.view layoutIfNeeded];
@@ -694,19 +743,19 @@ static BOOL adFree(void) {
 - (void)toggleLegacyGlass {
     if (!_legacyGlass.enabled || !_redesigned.selected) return;
     [_legacyGlass setOn:!_legacyGlass.on animated:YES];
-    _legacyGlassCard.accessibilityValue = _legacyGlass.on ? @"On" : @"Off";
+    _legacyGlassCard.accessibilityValue = SGL(_legacyGlass.on ? @"On" : @"Off");
     [self refresh];
 }
 
 - (void)toggleAds {
     [_ads setOn:!_ads.on animated:YES];
-    _adsCard.accessibilityValue = _ads.on ? @"On" : @"Off";
+    _adsCard.accessibilityValue = SGL(_ads.on ? @"On" : @"Off");
     [self refresh];
 }
 
 - (void)toggleSponsorBlock {
     [_sponsorBlock setOn:!_sponsorBlock.on animated:YES];
-    _sponsorBlockCard.accessibilityValue = _sponsorBlock.on ? @"On" : @"Off";
+    _sponsorBlockCard.accessibilityValue = SGL(_sponsorBlock.on ? @"On" : @"Off");
     [self refresh];
 }
 
@@ -719,8 +768,8 @@ static BOOL adFree(void) {
 
 - (void)refresh {
     UIButtonConfiguration *config = _primary.configuration;
-    NSString *title = self.needsRestart ? @"Restart Spotify" : @"Start listening";
-    config.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]}];
+    NSString *title = SGL(self.needsRestart ? @"Restart Spotify" : @"Start listening");
+    config.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{NSFontAttributeName: tourFont(17, UIFontWeightSemibold)}];
     _primary.configuration = config;
 }
 
@@ -763,5 +812,6 @@ void SGShowOnboarding(void) {
     }
     SGOnboardingController *tour = [SGOnboardingController new];
     sg_tour = tour;
+    SGPresentDark(tour);
     [top presentViewController:tour animated:YES completion:nil];
 }

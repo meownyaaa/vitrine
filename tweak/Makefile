@@ -20,6 +20,15 @@ ifneq ($(wildcard ../scripts/whats-new.sh),)
 $(shell ../scripts/whats-new.sh $(SG_VERSION) ../CHANGELOG.md Sources/App/Onboarding/SGWhatsNewNotes.h)
 endif
 
+# The commit (and, with uncommitted changes, the build time) About shows beside the version, the same way.
+ifndef SG_BUILD_TIME
+SG_BUILD_TIME := $(shell date +%m%d.%H%M)
+endif
+export SG_BUILD_TIME
+ifneq ($(wildcard ../scripts/build-stamp.sh),)
+$(shell SG_BUILD_TIME='$(SG_BUILD_TIME)' ../scripts/build-stamp.sh Sources/App/About/SGBuildStamp.h)
+endif
+
 TWEAK_NAME := spotifyglass
 
 # Every source under Sources/, so a new feature needs no Makefile edit. Shared/Flags/SGFlagList.m
@@ -29,8 +38,19 @@ spotifyglass_CFLAGS := -fobjc-arc -ISources -DSG_VERSION=\"$(SG_VERSION)\"
 # The phone driver (Diagnostics/Driver.m) goes only into builds that carry FLEX: scripts/pipeline.sh sets
 # SG_DRIVER=1 for those, and every other build (make release, the release workflow's .deb) leaves it out.
 SG_DRIVER ?= 0
+# Warnings on top of the -Wall that Theos turns into errors. These stay warnings, as another Xcode may see one where ours sees none, and
+# that is not to stop anybody's build. SG_STRICT=1 makes them errors: the build job of .github/workflows/checks.yml sets it.
+# scripts/check-sdk.sh reads this line and compiles with them as errors too. Vitrine's own code only: vendor/ has its own Makefile.
+SG_WARNINGS := -Wextra -Wno-unused-parameter -Wunreachable-code -Wimplicit-fallthrough -Wunguarded-availability -Wconditional-uninitialized
+SG_STRICT ?= 0
+ifeq ($(SG_STRICT),1)
+# Counted from the build's log by scripts/check-nullable.py, so never an error.
+spotifyglass_CFLAGS += $(SG_WARNINGS) -Wnullable-to-nonnull-conversion -Wno-error=nullable-to-nonnull-conversion
+else
+spotifyglass_CFLAGS += $(SG_WARNINGS) $(patsubst -W%,-Wno-error=%,$(filter-out -Wno-%,$(SG_WARNINGS)))
+endif
 spotifyglass_CFLAGS += -DSG_DRIVER=$(SG_DRIVER)
-spotifyglass_FRAMEWORKS := UIKit QuartzCore UniformTypeIdentifiers MediaPlayer CoreImage AudioToolbox AVFoundation CoreHaptics Accelerate CoreMotion CoreML CoreText OSLog PhotosUI ImageIO Vision
+spotifyglass_FRAMEWORKS := UIKit QuartzCore UniformTypeIdentifiers MediaPlayer CoreImage AudioToolbox AVFoundation AVKit CoreMedia CoreVideo CoreHaptics Accelerate CoreMotion CoreML CoreText OSLog PhotosUI ImageIO Vision NaturalLanguage Network Metal
 # zlib unpacks KuGou's KRC lyrics (Shared/LyricsSources/KuGou.m).
 spotifyglass_LIBRARIES := z sqlite3
 # Logos hooks go through the Objective-C runtime, not Substrate. The dylib still links CydiaSubstrate,
@@ -54,11 +74,7 @@ spotifyglass.all.tweak.variables: sg-audio
 sg-audio:
 	@$(MAKE) --no-print-directory -C $(SG_AUDIO) PLATFORM=ios
 
-# The layers of Sources/ stay apart (scripts/check-layers.sh): an import across them fails the build.
-# The traps AGENTS.md lists that a script can see fail it too (scripts/check-traps.sh).
-# The app language tables hold to one set of lines (scripts/check-languages.py), or the build fails too.
-# A copy of tweak/ made without the scripts beside it builds unchecked.
+# The source checks (scripts/check.sh, the same ones `make check` and every pull request run) fail the build: layers,
+# known traps, settings and language tables. A copy of tweak/ made without the scripts beside it builds unchecked.
 before-all::
-	@if [ -x ../scripts/check-layers.sh ]; then ../scripts/check-layers.sh Sources; fi
-	@if [ -x ../scripts/check-traps.sh ]; then ../scripts/check-traps.sh Sources; fi
-	@if [ -f ../scripts/check-languages.py ]; then python3 ../scripts/check-languages.py Sources; fi
+	@if [ -x ../scripts/check.sh ]; then ../scripts/check.sh sources; fi

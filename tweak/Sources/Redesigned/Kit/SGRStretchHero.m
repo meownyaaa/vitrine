@@ -1,5 +1,7 @@
 #import "Core/SGCore.h"
 #import "SGRStretchHero.h"
+#import "SGRSideways.h"
+#import "SGRTokens.h"
 
 const CGFloat SGRStretchHeroDissolve = 0.46, SGRStretchHeroScrim = 140, SGRStretchHeroScrimAlpha = 0.28;
 
@@ -58,7 +60,31 @@ static void setFrame(UIView *view, CGRect frame) {
 - (void)setDissolves:(BOOL)dissolves {
     if (_dissolves == dissolves) return;
     _dissolves = dissolves;
-    _content.layer.mask = dissolves ? _mask : nil;
+    [self sgr_applyMask];
+}
+
+- (BOOL)sideways {
+    return !CGRectIsEmpty(_sidewaysFrame);
+}
+
+- (void)sgr_applyMask {
+    _content.layer.mask = _dissolves && !self.sideways ? _mask : nil;
+}
+
+- (void)setSidewaysFrame:(CGRect)frame {
+    if (CGRectEqualToRect(_sidewaysFrame, frame)) return;
+    _sidewaysFrame = frame;
+    BOOL sideways = self.sideways;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.cornerRadius = sideways ? SGRRadiusCover : 0;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    // Its hidden is a subclass's.
+    _scrim.opacity = sideways ? 0 : 1;
+    [self sgr_applyMask];
+    [CATransaction commit];
+    [self setNeedsLayout];
+    [self sgr_place];
 }
 
 - (CGFloat)pull {
@@ -67,7 +93,7 @@ static void setFrame(UIView *view, CGRect frame) {
 }
 
 - (CGFloat)stretch {
-    return _restHeight < 1 ? 0 : MAX(0, self.bounds.size.height - _restHeight);
+    return _restHeight < 1 || self.sideways ? 0 : MAX(0, self.bounds.size.height - _restHeight);
 }
 
 // A pull is a change of the hero's height, so the frame write in -sgr_place is what lays this out again.
@@ -101,9 +127,17 @@ static void setFrame(UIView *view, CGRect frame) {
 }
 
 - (void)sgr_placeForPull:(CGFloat)pull {
+    if (self.sideways) {
+        setFrame(self, _sidewaysFrame);
+        SGRFadeUnderPlayer(self, nil);
+        return;
+    }
     UIView *host = self.superview;
     if (!host || _restHeight < 1 || host.bounds.size.width < 1) return;
-    setFrame(self, CGRectMake(0, -pull, host.bounds.size.width, _restHeight + pull));
+    // A square is placed in the whole width, by its own page.
+    CGRect across = _dissolves ? SGRCoverAcross(host) : host.bounds;
+    setFrame(self, CGRectMake(CGRectGetMinX(across), -pull, across.size.width, _restHeight + pull));
+    if (_dissolves) SGRFadeUnderPlayer(self, host);
     if (pull > kClipCheckPull && !_clipChecked) [self sgr_checkClip:pull];
 }
 

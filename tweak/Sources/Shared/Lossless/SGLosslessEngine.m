@@ -206,7 +206,7 @@ static BOOL load(NSString *path, double rate, NSString **error) {
     }
     free(l); free(r);
     sg_path = path;
-    SGLog(@"lossless: read %@, %llu frames at %.0f Hz in %.2f s", path.lastPathComponent, at, rate, CFAbsoluteTimeGetCurrent() - start);
+    SGLog(@"lossless: read a .%@ file, %llu frames at %.0f Hz in %.2f s", path.pathExtension, at, rate, CFAbsoluteTimeGetCurrent() - start);
     if (at + kChunk < sg_reader.frames) { *error = @"the file ended early"; drop(); return NO; }
     return YES;
 }
@@ -400,7 +400,7 @@ static NSDictionary *check(NSString **error) {
         return result;
     }
     int64_t expected = (int64_t)sg_playAsset + (int64_t)(sg_capStart - sg_playSource);
-    if (expected + sg_capLength > sg_reader.frames) {
+    if (expected + sg_capLength > (int64_t)sg_reader.frames) {
         result[@"note"] = @"past the end of the file";
         return result;
     }

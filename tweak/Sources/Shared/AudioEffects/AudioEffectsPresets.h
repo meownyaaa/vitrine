@@ -55,13 +55,14 @@ NSString *SGAutoEqNameOf(NSString *path);
 // cached copy still answering when GitHub does not). `done` runs once on the main queue, with the
 // headphones, and why GitHub did not answer when it did not.
 void SGAutoEqLoadIndex(BOOL refresh, void (^done)(NSArray<SGAutoEqHeadphone *> *headphones, NSString *error));
-// Downloads the headphone's GraphicEQ and applies it; `done` on the main queue with nil or why not.
+// Downloads the headphone's GraphicEQ and applies it; `done` on the main queue with nil or why not. A file that comes
+// after a newer pick is dropped, and one that comes after a move to another output counts for the output of the pick.
 void SGAutoEqApply(SGAutoEqHeadphone *headphone, void (^done)(NSString *error));
 // The second half of that: the file's text into the Graphic EQ, its switch and the master switch on. NO when
 // it is not GraphicEQ. When the output playing now is remembered (below), the pick becomes its correction.
 BOOL SGAutoEqApplyText(NSString *path, NSString *text);
-// None: the headphone's correction off (a curve of the user's own, with no headphone, stays), and None
-// remembered for the output playing now when it is remembered.
+// None: the headphone's correction off (a curve of the user's own, with no headphone, stays, and is back when the
+// correction had replaced it), and None remembered for the output playing now when it is remembered.
 void SGAutoEqTakeOff(void);
 
 #pragma mark - a correction per output
@@ -71,14 +72,18 @@ void SGAutoEqTakeOff(void);
 // EQ plays because its output connected, empty when none does.
 #define SGKeyDSPOutputs          @"spotifyglass.audioOutputs"
 #define SGKeyDSPOutputFollowed   @"spotifyglass.audioOutputs.followed"
+// The user's own Graphic EQ while a remembered correction stands in for it: {nodes, headphone, on}, and `left`, the
+// text the correction put there. A Graphic EQ whose text is another by now was changed by the user and stays.
+#define SGKeyDSPOutputOwn        @"spotifyglass.audioOutputs.own"
 // Posted on the main thread when the output or what is remembered changes.
 #define SGAutoEqOutputsChangedNotification @"SGAutoEqOutputsChangedNotification"
 
 // Audio went to another output (AVAudioSession's route, its first output; AudioEffects.x calls this at
-// launch and on every route change). A remembered output gets its correction, or None. Another output takes
-// off a correction that came on for a remembered one; a correction picked with no output remembered, and a
-// curve of the user's own, stay. Nothing happens while the UID stays the same. The master switch is left as
-// it is: a route change never turns the effects on.
+// launch and on every route change). A remembered output gets its correction, or None. On another output a
+// correction that came on for a remembered one goes, and the Graphic EQ it replaced is back; a correction picked
+// with no output remembered, and a curve of the user's own, stay. Nothing happens while the UID stays the same,
+// nor at a launch on the output audio last went to. The master switch is left as it is: a route change never
+// turns the effects on.
 void SGAutoEqOutputChanged(NSString *uid, NSString *name);
 // The output playing now, nil before the first call.
 NSString *SGAutoEqOutputUID(void);

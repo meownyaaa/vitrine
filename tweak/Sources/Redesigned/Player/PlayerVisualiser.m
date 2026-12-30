@@ -1,6 +1,6 @@
 // Player redesign: the Visualizer background, a calm spectrum of what is playing behind the player, in the
 // cover's colors, over the Fluid field held still (PlayerField.x sets the field for this choice,
-// and the ⋯ menu's Player Background submenu switches between backgrounds live).
+// and SGRPlayerMenuSetBackground switches between backgrounds live).
 //
 // The sound is Spotify's output as it plays, read on the render thread through the audio effects' notify
 // (SGAudioSetOutputReader, Shared/AudioEffects/AudioEffects.h) into SGRSpectrum.m's bands. Here, on the main
@@ -33,6 +33,7 @@
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/SpeedPitch.h"
 #import "Player.h"
+#import "Redesigned/Theme/PlayerSkin.h"
 #import "SGRSpectrum.h"
 
 // The two bands under 80 Hz stay out of the picture: sub-bass is quieter than the kick above it in most mixes,
@@ -74,8 +75,9 @@ static const NSTimeInterval kTransitionSlack = 0.05;
 
 static NSUInteger sg_readers;
 
-// The reader on while any view is moving, so nothing is analyzed while none is.
-static void needReader(BOOL need) {
+// The reader on while any view is moving, here or in a player style (Theme/SkinVis.m), so nothing is analyzed while
+// none is.
+void SGRPlayerSoundWanted(BOOL need) {
     if (need) {
         if (sg_readers++ == 0) {
             SGRSpectrumPrepare();
@@ -198,7 +200,7 @@ static UIColor *lit(UIColor *color, CGFloat luminance) {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotion) object:nil];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [_link invalidate];
-    if (_reading) needReader(NO);
+    if (_reading) SGRPlayerSoundWanted(NO);
 }
 
 #pragma mark - color
@@ -215,7 +217,7 @@ static UIColor *lit(UIColor *color, CGFloat luminance) {
     UIImage *image = SGRNowPlayingArtwork(NULL, NULL);
     if (!image) return;
     NSUInteger generation = ++_palette;
-    SGRPaletteRequest request = {CGSizeZero, NO, YES, YES, NO};
+    SGRPaletteRequest request = {.amoled = YES, .flow = YES};
     __weak SGRVisualiserView *weakSelf = self;
     [SGRPalette paletteForImage:image request:request completion:^(SGRPalette *palette) {
         SGRVisualiserView *view = weakSelf;
@@ -309,7 +311,7 @@ static UIColor *lit(UIColor *color, CGFloat luminance) {
 - (void)updateMotion {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotion) object:nil];
     BOOL front = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
-    BOOL may = self.window && front && !NSProcessInfo.processInfo.lowPowerModeEnabled && !SGRCoveredByWindow(self);
+    BOOL may = self.window && front && !NSProcessInfo.processInfo.lowPowerModeEnabled && !SGRCoveredByWindow(self) && !SGRPlayerSkinShowing();
     NSTimeInterval wait = SGPlayerTransitionEnds() - CACurrentMediaTime();
     if (may && (wait > 0 || SGRPlayerIsTransitioning())) {
         may = NO;
@@ -324,7 +326,7 @@ static UIColor *lit(UIColor *color, CGFloat luminance) {
 - (void)setReading:(BOOL)reading {
     if (reading == _reading) return;
     _reading = reading;
-    needReader(reading);
+    SGRPlayerSoundWanted(reading);
 }
 
 - (void)setMoving:(BOOL)moving {
@@ -506,11 +508,11 @@ void SGRPlayerVisualiserUpdate(void) {
     if (made) sg_view = [[SGRVisualiserView alloc] initWithFrame:CGRectZero];
     layOut(field);
     if (made) {
-        [sg_view setBlurred:SGRPlayerLyricsOpen() animated:NO];
+        [sg_view setBlurred:SGRPlayerStageOpen() animated:NO];
         [sg_view appear:field.window != nil];
         SGLog(@"redesign player: visualizer on the field");
     } else {
-        BOOL open = SGRPlayerLyricsOpen();
+        BOOL open = SGRPlayerStageOpen();
         if (open != sg_view.blurred) [sg_view setBlurred:open animated:sg_view.window != nil];
     }
 }
@@ -519,10 +521,12 @@ void SGRPlayerVisualiserUpdate(void) {
 
 void SGRPlayerMenuSetBackground(SGRPlayerBackgroundKind kind) {
     SGRPlayerBackgroundKind current = SGRPlayerBackground();
-    if (!SGRedesignedUI() || kind < SGRPlayerBackgroundStill || kind > SGRPlayerBackgroundPhoto || kind == current) return;
+    if (kind < SGRPlayerBackgroundStill || kind > SGRPlayerBackgroundPhoto || kind == current) return;
     SGSetInt(SGRKeyPlayerBackground, kind);
+    if (!SGRedesignedUI()) return;   // picked before the restart that brings the redesign: there is no player of its own yet
     if (kind == SGRPlayerBackgroundAnimated || current == SGRPlayerBackgroundAnimated) SGRPlayerMotionFollowBackground();
-    SGLog(@"redesign player: background switched to %@ from the menu", SGRPlayerBackgroundNames()[(NSUInteger)kind]);
+    SGLog(@"redesign player: background switched to %@", SGRPlayerBackgroundNames()[(NSUInteger)kind]);
     SGRPlayerVisualiserUpdate();
     SGRPlayerFieldApplyBackground();
+    SGRPlayerLandscapeBackgroundChanged();
 }

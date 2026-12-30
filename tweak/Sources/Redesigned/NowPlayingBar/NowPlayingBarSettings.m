@@ -1,14 +1,18 @@
-// The now playing bar's rows of the redesign, the Mini player section of the Player page
-// (Redesigned/Player/PlayerSettings.m puts them there).
+// The now playing bar's rows of the redesign, the Mini player section of the Tab bar & mini player page
+// (Redesigned/Navbar/NavbarSettings.m puts them there).
 #import "Core/SGCore.h"
 #import "Settings/SGModPage.h"
+#import "Redesigned/Kit/SGRMiniatures.h"
 #import "Redesigned/Navbar/Navbar.h"
+#import "Redesigned/Navbar/TabBarColor.h"
+#import "Redesigned/Theme/AppLook.h"
 #import "NowPlayingBar.h"
 
 NSArray<SGModRow *> *SGRNowPlayingBarRows(void) {
     // The tab bar reads the switch as each scroll goes; a bar minimized when it goes off grows back at once.
-    SGModRow *minimize = SGSwitchRow(@"Apple Music style", @"Between two tabs as a page scrolls down", SGRKeyNavbarMinimize);
+    SGModRow *minimize = SGFormerly(SGSwitchRow(@"Minimize on scroll", @"The bar shrinks in between two tabs as you scroll down", SGRKeyNavbarMinimize), @"Apple Music style");
     minimize.changed = ^(BOOL on) {
+        SGRUIKitTabBarMinimizeChanged();
         if (!on) {
             SGRSetTabBarScrollSquish(0, NO);
             SGRSetTabBarMinimized(NO, NO);
@@ -16,23 +20,28 @@ NSArray<SGModRow *> *SGRNowPlayingBarRows(void) {
         SGRRefreshTabBar();
         SGRNowPlayingBarFollowTabBar();
     };
-    SGModRow *nextButton = SGOptionRow(@"Next button", @"Skip forward button next to play", SGRKeyBarNextButton);
+    // What the switches say until they are set, which is what the bar does.
+    BOOL slim = SGRBarSlim(nil);
+    SGModRow *nextButton = (slim ? SGSwitchRow : SGOptionRow)(@"Next button", @"Skip forward button next to play", SGRKeyBarNextButton);
+    SGRWithLooks(nextButton, SGRMiniatureBar, SGRMiniatureBarNext);
     nextButton.changed = ^(BOOL on) {
         SGRRefreshNowPlayingBar();
     };
     SGModRow *progressBar = SGSwitchRow(@"Progress bar", @"Playback progress line along the bottom edge", SGRKeyBarProgress);
+    SGRWithLooks(progressBar, SGRMiniatureBar, SGRMiniatureBarProgress);
     progressBar.changed = ^(BOOL on) {
         SGRRefreshNowPlayingBar();
     };
-    SGModRow *compactBar = SGOptionRow(@"Compact mini player", @"48 pt pill with 32 pt artwork; shrinks the minimized tab bar to 48 pt circles", SGRKeyBarCompact);
+    SGModRow *compactBar = (SGRBarCompactByDefault(nil) ? SGSwitchRow : SGOptionRow)(@"Compact mini player", @"A slimmer bar with smaller artwork. Also makes the minimized tab bar smaller", SGRKeyBarCompact);
+    SGRWithLooks(compactBar, SGRMiniatureBar, SGRMiniatureBarCompact);
     compactBar.changed = ^(BOOL on) {
         SGRRefreshTabBar();
         SGRRefreshNowPlayingBar();
     };
-    SGModRow *artworkShape = SGChoiceRow(@"Artwork shape", @"Cover art shape on the mini player",
+    SGModRow *artworkShape = SGPickRow(@"Artwork shape", @"Cover art shape on the mini player",
                                          SGRKeyBarArtworkShape,
                                          @[@"Rounded square", @"Circle"],
-                                         SGRBarArtworkShapeCircle);
+                                         slim ? SGRBarArtworkShapeRoundedSquare : SGRBarArtworkShapeCircle);
     artworkShape.choiceNotes = @[
         @"Continuous rounded square matching Apple Music.",
         @"Circular cover art matching the classic Vitrine look.",
@@ -48,30 +57,63 @@ NSArray<SGModRow *> *SGRNowPlayingBarRows(void) {
     scrollSquish.changed = ^(BOOL on) {
         if (!on) SGRSetTabBarScrollSquish(0, NO);
     };
-    SGModRow *keepMinimized = !SGRLegacyTabBarOn() ? SGOptionRow(@"Stay minimized in player", @"Keep the bar minimized when opening the player", SGRKeyNavbarKeepMinimized) : nil;
+    SGModRow *keepMinimized = !SGRLegacyTabBarOn() ? SGSwitchRow(@"Stay minimized in player", @"Keep the bar minimized when opening the player", SGRKeyNavbarKeepMinimized) : nil;
     keepMinimized.waitsOn = SGRKeyNavbarMinimize;
-    SGModRow *inlineConnect = SGOptionRow(@"Device button", @"Kept on the bar between the tabs", SGRKeyBarInlineConnect);
+    SGModRow *inlineConnect = SGOptionRow(@"Device button when minimized", @"On the bar between the tabs", SGRKeyBarInlineConnect);
     inlineConnect.waitsOn = SGRKeyNavbarMinimize;
     inlineConnect.changed = ^(BOOL on) {
         SGRRefreshNowPlayingBar();
     };
-    SGModRow *hideConnect = SGHideRow(@"Hide the device button", @"On the full now playing bar", SGRHideBarConnect);
-    hideConnect.changed = ^(BOOL on) {
+    SGModRow *connect = SGFormerly(SGShownRow(@"Device button", @"On the full mini player", SGRHideBarConnect), @"Hide the device button");
+    connect.changed = ^(BOOL on) {
         SGRRefreshNowPlayingBar();
     };
+    // Turned off under the native look, or here before the button had a key of its own, it is Spotify's flag that is off.
+    id likeFlag = SGFlagOverride(SGRBarLikeFlag);
+    BOOL likeHidden = slim || (likeFlag && ![likeFlag boolValue]);
+    SGModRow *like = (likeHidden ? SGHiddenAtFirstRow : SGShownRow)(@"Like button", @"On the full mini player", SGRHideBarLike);
+    like.searchTerms = [like.searchTerms arrayByAddingObjectsFromArray:@[@"Add button", @"Save button"]];
+    like = SGFormerly(like, @"Hide the like button");
+    like.changed = ^(BOOL on) {
+        // Turned off under the native look, or here before the button had a switch of its own.
+        if (on && SGFlagOverride(SGRBarLikeFlag)) SGSetFlagOverride(SGRBarLikeFlag, nil);
+        SGRRefreshNowPlayingBar();
+    };
+    SGModRow *motion = SGAppliesAtOnce(SGSwitchRow(@"Animated mini player cover", @"Plays once when the album changes, up to 1 MB each", SGRKeyBarMotion));
+    motion.info = @"Only the names of albums and artists are sent to Apple Music. The cover stays still in Low Power Mode.";
     NSMutableArray<SGModRow *> *rows = [NSMutableArray arrayWithObject:minimize];
+    BOOL uikit = SGRUIKitTabBarOn();
+    if (SGRSystemTabBarAvailable()) {
+        SGModRow *apple = SGNeedsRestart(SGOptionRow(@"Apple's tab bar", @"iOS draws and shrinks the bar, not Vitrine. Turns off the search field in it", SGRKeySystemTabBar));
+        // Search's field needs the mod's own bar, so each of the two turns the other off (App/ModSettings.x).
+        apple.changed = ^(BOOL on) {
+            if (!on || !SGHidden(SGRKeyBottomSearch)) return;
+            SGRestartWillChange(SGRKeyBottomSearch, ^id { return @(SGHidden(SGRKeyBottomSearch)); });
+            SGSetEnabled(SGRKeyBottomSearch, NO);
+        };
+        [rows addObject:apple];
+    }
     if (expandOnUp) [rows addObject:expandOnUp];
-    if (scrollSquish) [rows addObject:scrollSquish];
-    if (keepMinimized) [rows addObject:keepMinimized];
+    if (scrollSquish && !uikit) [rows addObject:scrollSquish];
+    if (keepMinimized && !uikit) [rows addObject:keepMinimized];
+    if (!uikit) [rows addObject:compactBar];   // UIKit's place for the mini player has one height
     [rows addObjectsFromArray:@[
-        compactBar,
         progressBar,
         nextButton,
         artworkShape,
+        motion,
+        connect,
         inlineConnect,
-        hideConnect,
-        // Spotify's own flag for the bar's save button, forced off: Spotify leaves the button out.
-        SGKillRow(@"Hide the like button", @"ios-feature-nowplayingbar.add_button"),
+        like,
     ]];
+    // Below iOS 26 the dark is always there, and an app look has a plate of its own over the glass.
+    if (!SGBelowiOS26() && !SGRLookNow()) {
+        SGModRow *dim = SGSwitchRow(@"Darken over bright pages", @"Keeps text on the tab bar and mini player readable", SGRKeyBarDim);
+        dim.changed = ^(BOOL on) {
+            SGRRefreshTabBar();
+            SGRRefreshNowPlayingBar();
+        };
+        [rows addObject:dim];
+    }
     return rows;
 }

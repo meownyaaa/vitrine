@@ -12,7 +12,19 @@
 // The vocals come back from the model's complex mask times the spectrum, through the inverse STFT
 // (torch.istft: overlap-add of the windowed frames divided by the window's squared sum).
 //
-// Two copies of the model can stand behind one separator: the CPU's, which it is made with, and a faster one (the
+// The Instruments model (SCNet, MIT) stands in the same place with an STFT of its own: n_fft 4096, hop 1024, no window,
+// scaled by 1/64, the two seconds followed by 888 frames of silence to make 88 frames of 2049 bins, and each window brought
+// to a standard deviation of 1. Its `spectrum` is [1, 4098, 88, 2] in the layout above, and its `stems_spectrum`
+// [1, 3 * 4098, 88, 2], the vocals', the drums' and the bass's one after the other. Which of the two a model is, is read
+// from the name of its output.
+//
+// With two models (Combined) each window goes through both: the voice model takes the vocals out, and Instruments is given
+// the window less those, sample for sample, and finds the drums and the bass in it. They line up because both are given
+// the same kSGSingWindowFrames samples at 44.1 kHz and give back as many, whatever their STFTs: nothing is shifted,
+// resampled or kept from one window to the next between them. What Instruments still hears as vocals is left in the rest
+// of the song, so the four parts add up to it, and no vocals the first model found are in the other three.
+//
+// Two copies of the model, or of each, can stand behind one separator: the CPU's, which it is made with, and a faster one (the
 // Neural Engine's) handed over once it is loaded and warm, which then takes every window, in the background too. A
 // window the faster copy fails is done again on the CPU's, and the faster copy is not used again until another is
 // handed over (Sing.x drops it for the launch). The first windows on each copy are logged with their time.
@@ -31,6 +43,7 @@ enum {
     kSGSingBins = kSGSingFFT / 2 + 1,
     kSGSingSTFTFrames = kSGSingWindowFrames / kSGSingHop + 1,
     kSGSingSpectrumFloats = kSGSingBins * 2 * kSGSingSTFTFrames * 2,
+    kSGSingMostStems = 3,          // the vocals, the drums and the bass; the rest of the song is what is left
 };
 
 // The thermal state in a word, for the log.
@@ -49,18 +62,30 @@ typedef struct {
 @interface SGSingSeparator : NSObject
 // Nil `model` makes one that only does the STFT, for the harness.
 - (instancetype)initWithModel:(MLModel *)model;
-// The faster copy, already warm, and the name the log gives it; nil takes it away.
-- (void)setFastModel:(MLModel *)model named:(NSString *)name;
+// One model, or a voice model and then Instruments.
+- (instancetype)initWithModels:(NSArray<MLModel *> *)models;
+// Combined out of two separators, which both stay usable alone, by the same thread: `voice` goes on without `instruments`
+// while nobody needs the drums and the bass (SGSingLoader.h).
+- (instancetype)initWithVoice:(SGSingSeparator *)voice instruments:(SGSingSeparator *)instruments;
+// The faster copy of each of its models, already warm, and the name the log gives it; nil takes them away.
+- (void)setFastModels:(NSArray<MLModel *> *)models named:(NSString *)name;
+// Of two models together: a window's time is both's, and the faster copies are in use, or failed, as a pair.
 - (SGSingSeparatorStats)stats;
+// Which model it is, for what is kept of its work (SGSingCache.h); nil keeps nothing.
+@property (nonatomic, copy) NSString *identity;
+// The stems the model gives: 1, the vocals, or kSGSingMostStems.
+- (int)stems;
 // One prediction of silence on `model`, which Core ML spends allocating and specializing, so the first real window
 // does not; its time in seconds, or a negative number and `error` when the model failed or answered in a shape the
 // separator does not read.
 + (double)warmUp:(MLModel *)model error:(NSError **)error;
-// The window's spectrum in the model's layout, `spectrum` holding kSGSingSpectrumFloats.
+// The window's spectrum in the model's layout, `spectrum` holding kSGSingSpectrumFloats for a voice model.
 - (void)analyzeLeft:(const float *)left right:(const float *)right into:(float *)spectrum;
 // The inverse: kSGSingWindowFrames frames per channel out of a spectrum in the model's layout.
 - (void)synthesize:(const float *)spectrum left:(float *)left right:(float *)right;
 // The vocals of kSGSingWindowFrames frames of stereo; NO and `error` when the model failed.
 - (BOOL)separateLeft:(const float *)left right:(const float *)right vocalsLeft:(float *)vocalsLeft
          vocalsRight:(float *)vocalsRight error:(NSError **)error;
+// Another stem of the window last separated: 1 the drums, 2 the bass.
+- (void)readStem:(int)stem left:(float *)left right:(float *)right;
 @end

@@ -435,11 +435,13 @@ static const CGFloat kPullShare = 0.3, kMaxPull = 14, kPullStretch = 0.25;
 - (BOOL)canBePrevented:(UIGestureRecognizer *)other { return NO; }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b { return YES; }
 
-// The thumb's middle at the two ends of its travel, in the slider.
+// The thumb's middle at the left and the right end of its travel, in the slider. Right to left the lowest value is right.
 static void travelOf(UISlider *slider, CGFloat *lo, CGFloat *hi) {
     CGRect bounds = slider.bounds, track = [slider trackRectForBounds:bounds];
-    *lo = CGRectGetMidX([slider thumbRectForBounds:bounds trackRect:track value:slider.minimumValue]);
-    *hi = CGRectGetMidX([slider thumbRectForBounds:bounds trackRect:track value:slider.maximumValue]);
+    CGFloat least = CGRectGetMidX([slider thumbRectForBounds:bounds trackRect:track value:slider.minimumValue]);
+    CGFloat most = CGRectGetMidX([slider thumbRectForBounds:bounds trackRect:track value:slider.maximumValue]);
+    *lo = MIN(least, most);
+    *hi = MAX(least, most);
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -567,6 +569,8 @@ static const CGSize kSwitchTrack = {63, 28}, kSwitchThumb = {37, 24};
 static const CGFloat kSwitchInset = 2, kSwitchLiftX = 58.0 / 37, kSwitchLiftY = 38.333 / 24;
 // A tap's drop falls back this long after it set off across the track.
 static const NSTimeInterval kTapDropDelay = 0.2;
+// A finger this far up or down, and not along the track, scrolls the page: a scroll view starts at the same distance.
+static const CGFloat kScrollSlop = 10;
 
 @interface SGGlassSwitchView : UIView
 @property (nonatomic, weak) UISwitch *toggle;
@@ -618,9 +622,11 @@ static UIColor *surfaceOf(UISwitch *toggle) {
     return [UIColor colorWithRed:0x1C / 255.0 green:0x1C / 255.0 blue:0x1E / 255.0 alpha:1];
 }
 
-// The thumb's centre for `position`, in this view; past 0 or 1 while a drag pulls it on its rubber band.
+// The thumb's centre for `position`, in this view; past 0 or 1 while a drag pulls it on its rubber band. On is at the
+// left where the page reads right to left, as in UIKit's switch.
 - (CGPoint)thumbCenterAt:(CGFloat)position {
     CGFloat travel = kSwitchTrack.width - kSwitchThumb.width - 2 * kSwitchInset;
+    if (self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft) position = 1 - position;
     return CGPointMake(kSwitchInset + kSwitchThumb.width / 2 + travel * position, kSwitchTrack.height / 2);
 }
 
@@ -655,7 +661,8 @@ static UIColor *surfaceOf(UISwitch *toggle) {
 // Watches the switch's touches without taking any, as the slider's watch does: the thumb lifts at the touch, follows a
 // drag along the track, and at the touch's end the switch turns (a tap) or goes to the side the thumb was let go on (a
 // drag). UIKit's own drawing, which took the switch's touches, is kept unseen and out of hit-testing (hideOwnDrawing),
-// so the turn is made here; it is made only if UIKit has not turned the switch itself, so it never turns twice.
+// so the turn is made here; it is made only if UIKit has not turned the switch itself, so it never turns twice. A finger
+// that moves up or down scrolls the page, and its switch stays as it is.
 @interface SGGlassSwitchWatch : UIGestureRecognizer <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) SGGlassSwitchView *face;
 @end
@@ -663,6 +670,7 @@ static UIColor *surfaceOf(UISwitch *toggle) {
 @implementation SGGlassSwitchWatch {
     UITouch *_touch;
     CGFloat _startX, _startPosition;
+    CGFloat _startY;   // in the window: the switch scrolls along with the finger
     BOOL _dragging, _startOn;
     NSUInteger _press;
     UIImpactFeedbackGenerator *_tap;
@@ -686,6 +694,7 @@ static UIColor *surfaceOf(UISwitch *toggle) {
     if (_touch || !toggle.enabled) return;
     _touch = touches.anyObject;
     _startX = [_touch locationInView:toggle].x;
+    _startY = [_touch locationInView:nil].y;
     _startPosition = self.face.position;
     _startOn = toggle.isOn;
     _dragging = NO;
@@ -697,11 +706,24 @@ static UIColor *surfaceOf(UISwitch *toggle) {
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (!_touch || ![touches containsObject:_touch]) return;
+    // A finger moving diagonally can turn the drop before the page takes it: the scroll ends the press, as it ends UIKit's.
+    for (UIView *v = self.view.superview; v; v = v.superview) {
+        if (![v isKindOfClass:UIScrollView.class]) continue;
+        UIGestureRecognizerState pan = ((UIScrollView *)v).panGestureRecognizer.state;
+        if (pan == UIGestureRecognizerStateBegan || pan == UIGestureRecognizerStateChanged) {
+            [self finishTurning:NO];
+            return;
+        }
+    }
     CGFloat dx = [_touch locationInView:self.view].x - _startX;
-    if (!_dragging && fabs(dx) < 3) return;
+    if (!_dragging && fabs(dx) < 3) {
+        if (fabs([_touch locationInView:nil].y - _startY) > kScrollSlop) [self finishTurning:NO];
+        return;
+    }
     _dragging = YES;
     // Past an end the thumb follows by the square root of the overshoot, a rubber band (LiquidGlassKit).
     CGFloat travel = kSwitchTrack.width - kSwitchThumb.width - 2 * kSwitchInset;
+    if (self.view.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft) dx = -dx;
     CGFloat along = _startPosition * travel + dx;
     if (along < 0) along = -sqrt(-along);
     else if (along > travel) along = travel + sqrt(along - travel);

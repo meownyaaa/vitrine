@@ -49,9 +49,10 @@ static const CGFloat kCorner = 16, kGap = 8;
 // back button is no such item: it is a direct subview of the content view.
 static UIView *stackIn(UIView *content, BOOL leading) {
     CGFloat middle = content.bounds.size.width / 2;
+    BOOL left = leading != SGRRightToLeft(content);
     for (UIView *sub in content.subviews) {
         if (!SGClassIs(sub.class, @"_UIButtonBarStackView")) continue;
-        if ((CGRectGetMidX(sub.frame) < middle) == leading) return sub;
+        if ((CGRectGetMidX(sub.frame) < middle) == left) return sub;
     }
     return nil;
 }
@@ -109,10 +110,7 @@ static void conceal(UIView *view) {
 static void reveal(UIView *view) {
     if (!view) return;
     objc_setAssociatedObject(view, &kConcealedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    view.layer.hidden = NO;
-    view.layer.mask = nil;
-    view.userInteractionEnabled = YES;
-    view.accessibilityElementsHidden = NO;
+    SGRReveal(view);
 }
 
 UIView *SGRBarBlurOf(UINavigationController *navigation) {

@@ -1,8 +1,14 @@
 #import "Core/SGCore.h"
 #import "Settings/SGPage.h"
+#import "Settings/SGModPage.h"
 #import "Settings/SGPageStyle.h"
 #import "Navbar.h"
+#import "Native/NowPlayingBar/NowPlayingBar.h"
+#import "Shared/Gestures/TapActions.h"
 #import "Shared/Navigation/AddTabSheet.h"
+#import "Shared/Navigation/BarTabs.h"
+#import "Shared/Navigation/StartPage.h"
+#import "Shared/Navigation/StockTabs.h"
 
 // What "Add a tab" offers: URIs Spotify's own router resolves to a page of its own, each with the
 // name of the SPTEncoreIcon class method that draws its glyph.
@@ -39,13 +45,25 @@ static NSMutableArray<NSMutableDictionary *> *navbarEntries(void) {
         if (![ident isKindOfClass:NSString.class] || [seen containsObject:ident]) continue;
         if (!entry[SGNavbarURI] && ![stock containsObject:ident]) continue;
         [seen addObject:ident];
-        [entries addObject:[entry mutableCopy]];
+        NSMutableDictionary *shown = [entry mutableCopy];
+        if (!entry[SGNavbarURI]) shown[SGNavbarTitle] = SGStockTabTitle(ident);   // in the language of now
+        [entries addObject:shown];
     }
     for (NSString *ident in stock) {
         if ([seen containsObject:ident]) continue;
-        [entries addObject:[@{SGNavbarID: ident, SGNavbarTitle: ident} mutableCopy]];
+        [entries addObject:[@{SGNavbarID: ident, SGNavbarTitle: SGStockTabTitle(ident)} mutableCopy]];
     }
     return entries;
+}
+
+// The tabs the bar shows, as the shared pages list them (BarTabs.h). With Custom navbar off those are Spotify's.
+NSArray<NSDictionary *> *SGNavbarShownTabs(void) {
+    NSMutableArray<NSDictionary *> *tabs = [NSMutableArray array];
+    BOOL custom = SGEnabled(SGKeyNavbar);
+    for (NSDictionary *entry in navbarEntries()) {
+        if (custom ? ![entry[SGNavbarHidden] boolValue] : !entry[SGNavbarURI]) [tabs addObject:entry];
+    }
+    return tabs;
 }
 
 // A tab of the mod's own carries an identity of its own, so the same page can sit on the bar twice
@@ -69,7 +87,7 @@ static void appendTab(NSDictionary *tab) {
 
 - (instancetype)init {
     if (!(self = [super initWithStyle:UITableViewStyleInsetGrouped])) return nil;
-    self.title = SGL(@"Split Tabs");
+    self.title = SGL(@"Split tabs");
     return self;
 }
 
@@ -115,7 +133,7 @@ static void appendTab(NSDictionary *tab) {
     NSString *where = SGL([entry[SGNavbarHidden] boolValue] ? @"Hidden" : apart ? @"Apart, on the right" : @"With the others");
     SGFillCell(cell, entry[SGNavbarTitle], where, nil, nil);
     UISwitch *toggle = [UISwitch new];
-    toggle.onTintColor = SGGreen();
+    toggle.onTintColor = SGAccentFill();
     toggle.on = apart;
     toggle.tag = path.row;
     [toggle addTarget:self action:@selector(toggled:) forControlEvents:UIControlEventValueChanged];
@@ -136,9 +154,10 @@ static void appendTab(NSDictionary *tab) {
 
 typedef NS_ENUM(NSInteger, SGNavbarSection) {
     SGNavbarSectionSwitch,
+    SGNavbarSectionMiniPlayer,   // the link to the now playing bar's page, drawn by SGModPage
     SGNavbarSectionTabs,
     SGNavbarSectionAdd,
-    SGNavbarSectionSplit,
+    SGNavbarSectionSplit,   // Split tabs, Start page, Double tap and hold
     SGNavbarSectionReset,
     SGNavbarSectionCount,
 };
@@ -146,26 +165,28 @@ typedef NS_ENUM(NSInteger, SGNavbarSection) {
 // The tabs, in the order the bar shows them: drag to reorder, tap to show or hide, swipe a tab of
 // your own away. Spotify's own tabs can only be hidden, never removed. Mod Settings and the welcome
 // tour show the same editor.
-@interface SGNavbarPage : SGPage
+@interface SGNavbarPage : SGModPage
 @end
 
 @implementation SGNavbarPage {
     NSMutableArray<NSMutableDictionary *> *_entries;
-    UIView *_intro;
 }
 
+// SGModPage keeps the Mini player row, and an empty section for each one this page draws itself.
 - (instancetype)init {
-    if (!(self = [super initWithStyle:UITableViewStyleInsetGrouped])) return nil;
-    self.title = SGL(@"Tab bar");
-    return self;
+    SGModSection *miniPlayer = SGSection(nil, @[
+        SGFormerly(SGIndexedPageRow(@"Mini player", ^UIViewController *{ return SGNowPlayingBarSettingsPage(); }), @"Now playing bar"),
+    ]);
+    NSMutableArray<SGModSection *> *sections = [NSMutableArray array];
+    for (NSInteger i = 0; i < SGNavbarSectionCount; i++)
+        [sections addObject:i == SGNavbarSectionMiniPlayer ? miniPlayer : SGSection(nil, @[])];
+    return [super initWithTitle:@"Tab bar & mini player" intro:nil sections:sections footer:nil];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.tableView.allowsSelectionDuringEditing = YES;
     self.tableView.editing = YES;
-    _intro = SGNote(@"Drag to reorder, tap to show or hide.");
-    self.tableView.tableHeaderView = _intro;
     _entries = navbarEntries();
 }
 
@@ -174,14 +195,15 @@ typedef NS_ENUM(NSInteger, SGNavbarSection) {
     [self.tableView reloadData];
 }
 
-- (void)viewWillLayoutSubviews {
-    [super viewWillLayoutSubviews];
-    SGFitNote(self.tableView, _intro, 24, 0);
+// Start page, pushed from here, changes what its row says.
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reload];
 }
 
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    SGInsetForBars(self.tableView);
+- (UIView *)tableView:(UITableView *)table viewForFooterInSection:(NSInteger)section {
+    if (section == SGNavbarSectionMiniPlayer) return [super tableView:table viewForFooterInSection:section];
+    return section == SGNavbarSectionTabs ? SGSectionFooter(table, SGL(@"Drag to reorder, tap to show or hide.")) : nil;
 }
 
 - (void)save {
@@ -192,11 +214,9 @@ typedef NS_ENUM(NSInteger, SGNavbarSection) {
     SGRefreshTabBar();
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table {
-    return SGNavbarSectionCount;
-}
-
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    if (section == SGNavbarSectionMiniPlayer) return [super tableView:table numberOfRowsInSection:section];
+    if (section == SGNavbarSectionSplit) return 3;
     return section == SGNavbarSectionTabs ? (NSInteger)_entries.count : 1;
 }
 
@@ -205,28 +225,32 @@ typedef NS_ENUM(NSInteger, SGNavbarSection) {
 }
 
 - (UIView *)tableView:(UITableView *)table viewForHeaderInSection:(NSInteger)section {
+    if (section == SGNavbarSectionMiniPlayer) return [super tableView:table viewForHeaderInSection:section];
     NSString *title = [self headerFor:section];
     return title ? SGSectionHeader(table, title) : nil;
 }
 
 - (CGFloat)tableView:(UITableView *)table heightForHeaderInSection:(NSInteger)section {
+    if (section == SGNavbarSectionMiniPlayer) return [super tableView:table heightForHeaderInSection:section];
     if ([self headerFor:section]) return SGSectionHeaderHeight();
     return [self tableView:table numberOfRowsInSection:section] ? SGSectionGap : CGFLOAT_MIN;
 }
 
 - (CGFloat)tableView:(UITableView *)table heightForFooterInSection:(NSInteger)section {
-    return CGFLOAT_MIN;
+    if (section == SGNavbarSectionMiniPlayer) return [super tableView:table heightForFooterInSection:section];
+    return section == SGNavbarSectionTabs ? SGSectionFooterHeight(table, SGL(@"Drag to reorder, tap to show or hide.")) : CGFLOAT_MIN;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    if (path.section == SGNavbarSectionMiniPlayer) return [super tableView:table cellForRowAtIndexPath:path];
     UITableViewCell *cell = SGDequeueCell(table, @"navbar");
     switch (path.section) {
         case SGNavbarSectionSwitch: {
-            SGFillCell(cell, SGL(@"Custom navbar"), nil, nil, nil);
+            SGFillCell(cell, SGL(@"Custom tab bar"), nil, nil, nil);
             UISwitch *toggle = [UISwitch new];
-            toggle.onTintColor = SGGreen();
+            toggle.onTintColor = SGAccentFill();
             toggle.on = SGEnabled(SGKeyNavbar);
-            [toggle addTarget:self action:@selector(toggled:) forControlEvents:UIControlEventValueChanged];
+            [toggle addTarget:self action:@selector(customToggled:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
             break;
         }
@@ -236,19 +260,32 @@ typedef NS_ENUM(NSInteger, SGNavbarSection) {
             NSString *uri = entry[SGNavbarURI];
             SGFillCell(cell, entry[SGNavbarTitle], hidden ? SGL(@"Hidden") : (uri ?: SGL(@"Spotify's own tab")),
                      hidden ? SGGrey() : nil, hidden ? @"eye.slash" : @"eye");
+            // The eye is wider than the other rows' symbols.
+            UIListContentConfiguration *content = (UIListContentConfiguration *)cell.contentConfiguration;
+            content.imageProperties.reservedLayoutSize = CGSizeMake(26, 0);
+            content.imageToTextPadding = 12;
+            cell.contentConfiguration = content;
+            SGSeparatorFrom(cell, 16 + 26 + 12);
             break;
         }
         case SGNavbarSectionAdd:
-            SGFillCell(cell, SGL(@"Add a tab…"), nil, nil, @"plus");
+            SGFillCell(cell, SGL(@"Add a tab"), nil, SGAccentMark(), nil);
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             break;
         case SGNavbarSectionSplit:
-            SGFillCell(cell, SGL(@"Split tabs"), SGL(@"Place chosen tabs apart on the right"), nil, @"rectangle.split.2x1");
-            cell.accessoryView = SGSymbolView(@"chevron.right", 13, UIImageSymbolWeightSemibold, 16);
+            if (path.row == 1) SGFillCell(cell, SGL(@"Start page"), nil, nil, nil);
+            else if (path.row == 2) SGFillCell(cell, SGL(@"Double tap and hold"), SGL(@"On the tabs and the mini player"), nil, nil);
+            else SGFillCell(cell, SGL(@"Split tabs"), SGL(@"Place chosen tabs apart on the right"), nil, nil);
+            if (path.row == 1) {
+                __weak typeof(self) weakSelf = self;
+                SGEndWithStartPageMenu(cell, SGNavbarShownTabs(), ^{ [weakSelf.tableView reloadData]; });
+                break;
+            }
+            cell.accessoryView = SGChevronView();
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             break;
         default:
-            SGFillCell(cell, SGL(@"Use Spotify's order"), nil, nil, @"arrow.uturn.backward");
+            SGFillCell(cell, SGL(@"Use Spotify's tabs"), nil, SGRed(), nil);
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             break;
     }
@@ -267,6 +304,11 @@ typedef NS_ENUM(NSInteger, SGNavbarSection) {
 - (UITableViewCellEditingStyle)tableView:(UITableView *)table editingStyleForRowAtIndexPath:(NSIndexPath *)path {
     if (path.section != SGNavbarSectionTabs) return UITableViewCellEditingStyleNone;
     return _entries[(NSUInteger)path.row][SGNavbarURI] ? UITableViewCellEditingStyleDelete : UITableViewCellEditingStyleNone;
+}
+
+// Room at the left only for the minus of a tab that can go.
+- (BOOL)tableView:(UITableView *)table shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)path {
+    return [self tableView:table editingStyleForRowAtIndexPath:path] == UITableViewCellEditingStyleDelete;
 }
 
 - (NSIndexPath *)tableView:(UITableView *)table targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)from toProposedIndexPath:(NSIndexPath *)to {
@@ -288,6 +330,10 @@ typedef NS_ENUM(NSInteger, SGNavbarSection) {
 }
 
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    if (path.section == SGNavbarSectionMiniPlayer) {
+        [super tableView:table didSelectRowAtIndexPath:path];
+        return;
+    }
     [table deselectRowAtIndexPath:path animated:YES];
     if (path.section == SGNavbarSectionTabs) {
         NSMutableDictionary *entry = _entries[(NSUInteger)path.row];
@@ -301,19 +347,21 @@ typedef NS_ENUM(NSInteger, SGNavbarSection) {
             [weakSelf reload];
         });
     } else if (path.section == SGNavbarSectionSplit) {
-        [self.navigationController pushViewController:[SGSplitTabsPage new] animated:YES];
+        if (path.row == 1) return;
+        [self.navigationController pushViewController:path.row == 0 ? [SGSplitTabsPage new]
+                : SGTapActionsSettingsPage(SGNavbarShownTabs(), ^{ SGRefreshTabBar(); }) animated:YES];
     } else if (path.section == SGNavbarSectionReset) {
         [self reset];
     }
 }
 
-- (void)toggled:(UISwitch *)toggle {
+- (void)customToggled:(UISwitch *)toggle {
     SGSetEnabled(SGKeyNavbar, toggle.on);
     SGRefreshTabBar();
 }
 
 - (void)reset {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:SGL(@"Use Spotify's order")
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:SGL(@"Use Spotify's Tabs")
                                                                   message:SGL(@"Every tab of Spotify's comes back where Spotify put it, the tabs you added go, and no tab is split apart.")
                                                            preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:SGL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
@@ -324,6 +372,7 @@ typedef NS_ENUM(NSInteger, SGNavbarSection) {
         self->_entries = navbarEntries();
         [self.tableView reloadData];
     }]];
+    SGPresentDark(alert);
     [self presentViewController:alert animated:YES completion:nil];
 }
 

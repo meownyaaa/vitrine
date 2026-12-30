@@ -8,12 +8,13 @@
 // put. The list typed into (AutocompleteSERPViewController) is the same class without the identifier, and its top rows
 // are suggestions, so it is left alone. The first row's cover is a UIImageView 48x48 deep in the cell
 // (Element_List.CollectionViewCell). A row whose cover has not loaded shows a grey 48x48 UIView instead, which says
-// nothing about the color: no image yet means wait, and the wash keeps what it had.
+// nothing about the color: no image yet means wait, and the wash keeps what it had until the last look (kLooksAgain).
 //
 // The list's layout pass finds item 0's cell and its cover (the cell for the index path, so a reused cell showing
 // another row is never mistaken for it) and asks the cover for its picture whenever that changes, which setting an image
 // does not lay anything out for. The palette is read once per image, by pointer. Item 0 scrolled off screen keeps the
 // color; a list with no items takes the wash away.
+// The page typed into has no first row of its own to read, so the card there hands over its color (SearchTopCard.x).
 // Threading: main thread only.
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
@@ -25,19 +26,37 @@
 static const CGFloat kWashHeight = 480;
 
 @interface SGRSearchWash : UIView
+@property (nonatomic, readonly) CAGradientLayer *gradient;
 @end
 @implementation SGRSearchWash
-+ (Class)layerClass {
-    return CAGradientLayer.class;
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _gradient = [CAGradientLayer layer];
+        [self.layer addSublayer:_gradient];
+    }
+    return self;
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat height = self.bounds.size.height;
-    ((CAGradientLayer *)self.layer).endPoint = CGPointMake(0.5, height > 0 ? MIN(1, kWashHeight / height) : 1);
+    CGRect frame = self.bounds;
+    CGFloat height = frame.size.height;
+    // On a phone on its side Spotify's results start beside the notch, and the color goes on to the edge of the screen.
+    if (SGRAppTurns()) {
+        BOOL sideways = SGRSideways(self.window);
+        CGRect screen = [self convertRect:self.window.bounds fromView:nil];
+        if (sideways) frame = CGRectMake(CGRectGetMinX(screen), 0, screen.size.width, height);
+        self.superview.clipsToBounds = !sideways;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _gradient.frame = frame;
+    _gradient.endPoint = CGPointMake(0.5, height > 0 ? MIN(1, kWashHeight / height) : 1);
+    [CATransaction commit];
 }
 @end
 
 static char kWashKey, kShownKey, kRetryKey, kCellKey;
+static BOOL sWashes;   // the switch, as it was at launch
 
 static void paint(UICollectionView *list, UIColor *color) {
     SGRSearchWash *wash = objc_getAssociatedObject(list, &kWashKey);
@@ -45,12 +64,11 @@ static void paint(UICollectionView *list, UIColor *color) {
         if (!color) return;
         wash = [SGRSearchWash new];
         wash.userInteractionEnabled = NO;
-        CAGradientLayer *layer = (CAGradientLayer *)wash.layer;
-        layer.startPoint = CGPointMake(0.5, 0);
+        wash.gradient.startPoint = CGPointMake(0.5, 0);
         objc_setAssociatedObject(list, &kWashKey, wash, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         list.backgroundView = wash;
     }
-    CAGradientLayer *layer = (CAGradientLayer *)wash.layer;
+    CAGradientLayer *layer = wash.gradient;
     UIColor *top = color ?: UIColor.blackColor;
     NSArray *colors = @[(id)top.CGColor, (id)[top colorWithAlphaComponent:0].CGColor];
     if ([layer.colors isEqualToArray:colors]) return;
@@ -60,7 +78,15 @@ static void paint(UICollectionView *list, UIColor *color) {
         fade.duration = SGRCrossfade;
         [layer addAnimation:fade forKey:@"colors"];
     }
+    // Without its own quarter second, which would take the fade's place.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     layer.colors = colors;
+    [CATransaction commit];
+}
+
+void SGRSearchWashTyped(UICollectionView *list, UIColor *color) {
+    if (sWashes) paint(list, color);
 }
 
 // The cover in the cell: the picture of 40pt or more (the row draws it at 48pt; its other image views are small
@@ -119,6 +145,10 @@ static void refresh(UICollectionView *list, BOOL pass) {
             UICollectionView *strongList = weakList;
             if (strongList) refresh(strongList, NO);
         });
+    } else if (shown) {
+        // A top result with no picture: the color was the one's before it.
+        objc_setAssociatedObject(list, &kShownKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        paint(list, nil);
     }
     if (!image || image == shown) return;
     objc_setAssociatedObject(list, &kShownKey, image, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -148,6 +178,7 @@ SGModRow *SGRSearchResultColorRow(void) {
 
 %ctor {
     if (!SGRedesignedUI() || !SGEnabled(SGRKeySearchResultColor)) return;
+    sWashes = YES;
     Class list = SGRSwiftClass(@"Search_FeatureImpl", @"TouchCancellingCollectionView");
     if (!list) {
         SGLog(@"class Search_FeatureImpl TouchCancellingCollectionView not found, the results page keeps its black");

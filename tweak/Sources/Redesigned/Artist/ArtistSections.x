@@ -19,10 +19,11 @@
 // A dropped cell is 0 tall but what it holds keeps the height it measured at, hidden and cut off by the
 // cell: content squeezed to 0 breaks Spotify's required constraints on every pass (Album/AlbumSections.x).
 #import "Core/SGCore.h"
+#import "Redesigned/Album/Album.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Artist.h"
 
-static char kSettledKey, kKindsKey, kDroppedKey;
+static char kSettledKey, kKindsKey, kDroppedKey, kMoreMovedKey;
 
 // The "You liked" row's heart sits on a 24pt black disc at the avatar's corner, a ring on any field but black
 // (device 2026-10-08). The disc goes; a soft shadow keeps the heart readable on the photo.
@@ -41,6 +42,19 @@ static void clearLikedBadge(UIView *cell) {
         });
     });
 }
+
+// A song's ⋯ at the end of its row, as an album's. The song is looked for at the accessibility text sizes alone, and once
+// more after them, to put ⋯ back.
+static void placeMore(UICollectionViewCell *cell) {
+    BOOL large = UIContentSizeCategoryIsAccessibilityCategory(cell.traitCollection.preferredContentSizeCategory);
+    if (!large && !objc_getAssociatedObject(cell, &kMoreMovedKey)) return;
+    objc_setAssociatedObject(cell, &kMoreMovedKey, large ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIView *title = SGFirstView(cell, ^BOOL(UIView *v) { return SGClassEndsWith(v.class, @"RetrievalRowElementUI9TitleView"); });
+    if (!title) return;
+    [cell.contentView layoutIfNeeded];   // a new row has no size in its views before it
+    SGRRowPlaceMore(cell.contentView, title);
+}
+
 typedef NS_ENUM(NSInteger, SGRArtistCell) {
     SGRArtistCellOther,
     SGRArtistCellSpacer,
@@ -56,9 +70,9 @@ static __unsafe_unretained NSString *const dropped[] = {nil, nil, nil, @"the vid
 
 static SGRArtistCell kindOf(UIView *content, CGFloat height) {
     __block SGRArtistCell kind = SGRArtistCellOther;
-    SGForEachView(content, ^(UIView *v) {
+    SGFirstView(content, ^BOOL(UIView *v) {
         NSString *identifier = v.accessibilityIdentifier;
-        if (kind != SGRArtistCellOther || !identifier.length) return;
+        if (!identifier.length) return NO;
         if ([identifier isEqualToString:@"Components.UI.MusicVideoShelfHeader"] ||
             [identifier isEqualToString:@"Music-Videos.Video-Card-Carousel"] ||
             [identifier isEqualToString:@"WatchFeedCarouselEntryPointElement"]) kind = SGRArtistCellVideos;
@@ -66,11 +80,11 @@ static SGRArtistCell kindOf(UIView *content, CGFloat height) {
         else if ([identifier isEqualToString:@"Components.UI.UpcomingReleaseRow"]) kind = SGRArtistCellCountdown;
         else if ([identifier hasPrefix:@"Components.UI.CreatorBiographyCard"]) kind = SGRArtistCellAbout;
         else if ([identifier isEqualToString:@"Components.UI.SectionHeadingHome"]) kind = SGRArtistCellHeading;
+        return kind != SGRArtistCellOther;
     });
     if (kind == SGRArtistCellOther && height <= 16.5 && content.subviews.count <= 1) {
-        __block BOOL empty = YES;
-        SGForEachView(content, ^(UIView *v) { if (v.accessibilityIdentifier.length) empty = NO; });
-        if (empty) kind = SGRArtistCellSpacer;
+        UIView *named = SGFirstView(content, ^BOOL(UIView *v) { return v.accessibilityIdentifier.length > 0; });
+        if (!named) kind = SGRArtistCellSpacer;
     }
     return kind;
 }
@@ -127,9 +141,7 @@ static BOOL onPageList(UICollectionViewCell *cell) {
 static void settle(UICollectionViewCell *cell, CGFloat natural) {
     UIView *content = cell.contentView;
     objc_setAssociatedObject(cell, &kSettledKey, @(natural), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (content.autoresizingMask & UIViewAutoresizingFlexibleHeight) content.autoresizingMask &= ~UIViewAutoresizingFlexibleHeight;
-    CGRect frame = CGRectMake(0, 0, cell.bounds.size.width, natural);
-    if (!CGRectEqualToRect(content.frame, frame)) content.frame = frame;
+    SGRHoldContent(cell, CGRectMake(0, 0, cell.bounds.size.width, natural));
     if (!content.hidden) content.hidden = YES;
     if (!cell.clipsToBounds) cell.clipsToBounds = YES;
     cell.accessibilityElementsHidden = YES;
@@ -138,8 +150,7 @@ static void settle(UICollectionViewCell *cell, CGFloat natural) {
 static void unsettle(UICollectionViewCell *cell) {
     UIView *content = cell.contentView;
     objc_setAssociatedObject(cell, &kSettledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    content.autoresizingMask |= UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    content.frame = cell.bounds;
+    SGRReleaseContent(cell);
     content.hidden = NO;
     cell.clipsToBounds = NO;
     cell.accessibilityElementsHidden = NO;
@@ -190,6 +201,15 @@ static void logOnce(NSString *what) {
         if (objc_getAssociatedObject(cell, &kSettledKey)) unsettle(cell);
         return %orig;
     }
+    // Still dropped, with the content and the width it was measured at: 0 without measuring it again (Album/AlbumSections.x).
+    if (objc_getAssociatedObject(cell, &kSettledKey) && cell.contentView.bounds.size.width == attributes.size.width &&
+        [droppedOf(list) containsObject:attributes.indexPath]) {
+        // A shelf measured before its heading takes it along once that is measured.
+        if (kindsOf(list)[attributes.indexPath].integerValue >= SGRArtistCellVideos) dropHeadingOf(list, attributes.indexPath);
+        UICollectionViewLayoutAttributes *zero = [attributes copy];
+        zero.size = CGSizeMake(zero.size.width, 0);
+        return zero;
+    }
     UICollectionViewLayoutAttributes *result = %orig;
     NSIndexPath *path = attributes.indexPath;
     UIView *content = cell.contentView.subviews.firstObject ?: cell.contentView;
@@ -214,15 +234,17 @@ static void logOnce(NSString *what) {
 
 // The cell's own passes size the content to the cell again.
 - (void)layoutSubviews {
-    %orig;
     UICollectionViewCell *cell = (UICollectionViewCell *)self;
     NSNumber *settled = objc_getAssociatedObject(self, &kSettledKey);
+    if (!settled || !SGRContentHeld(cell)) %orig;
     if (settled) settle(cell, settled.doubleValue);
     if (onPageList(cell)) {
         // What the cell paints over the field -- the "You liked" row, every carousel's collection and the
         // fade Popular's "See more" draws over its last track (device, trees/continuous/3.txt 2026-09-18).
         SGRClearCellPaint(cell);
+        SGRLiftGrays(cell);
         clearLikedBadge(cell);
+        placeMore(cell);
         SGRArtistDressAbout(cell);
     }
 }

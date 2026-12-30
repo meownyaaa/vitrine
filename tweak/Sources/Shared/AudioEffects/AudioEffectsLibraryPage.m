@@ -44,15 +44,9 @@ static UITableViewCell *errorCell(UITableView *table, NSString *text) {
     return cell;
 }
 
-static UITableViewCell *tiledCell(UITableView *table, NSString *title, NSString *subtitle, NSString *symbol, UIColor *color) {
+static UITableViewCell *actionCell(UITableView *table, NSString *title, NSString *subtitle, BOOL erases) {
     UITableViewCell *cell = SGDequeueCell(table, @"action");
-    SGFillCell(cell, title, subtitle, color, nil);
-    UIListContentConfiguration *content = (UIListContentConfiguration *)cell.contentConfiguration;
-    content.image = SGTileImage(symbol);
-    content.imageToTextPadding = 14;
-    cell.contentConfiguration = content;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    cell.separatorInset = UIEdgeInsetsMake(0, 58, 0, 0);
+    SGFillActionCell(cell, title, subtitle, erases);
     return cell;
 }
 
@@ -159,7 +153,7 @@ static UITableViewCell *tiledCell(UITableView *table, NSString *title, NSString 
 
 - (void)viewWillLayoutSubviews {
     [super viewWillLayoutSubviews];
-    SGFitNote(self.tableView, _footer, 16, 24);
+    SGFitNote(self.tableView, _footer, 8, 24);
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -181,7 +175,7 @@ static UITableViewCell *tiledCell(UITableView *table, NSString *title, NSString 
     if (path.section == 0) return [self errorCellIn:table];
     if (path.section == 2) {
         NSString *subtitle = [NSString stringWithFormat:SGL(@"A %@ file from Files"), extensionList(_kind)];
-        return tiledCell(table, SGL(@"Import file…"), subtitle, @"square.and.arrow.down", nil);
+        return actionCell(table, SGL(@"Import file…"), subtitle, NO);
     }
     UITableViewCell *cell = SGDequeueCell(table, @"file");
     if (!_files.count) {
@@ -193,7 +187,7 @@ static UITableViewCell *tiledCell(UITableView *table, NSString *title, NSString 
     BOOL chosen = [name isEqualToString:SGDSPString(fileKeyOf(_kind))];
     SGFillCell(cell, name, nil, nil, nil);
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    SGCheckCell(cell, chosen, SGGreen());
+    SGCheckCell(cell, chosen, SGAccentMark());
     return cell;
 }
 
@@ -227,7 +221,7 @@ static UITableViewCell *tiledCell(UITableView *table, NSString *title, NSString 
 // The chosen file going leaves the effect with none, rather than naming a file that is not there.
 - (void)deleteFile:(NSString *)name at:(NSIndexPath *)path {
     if (!SGDSPDeleteFile(_kind, name)) {
-        SGShowNotice(self, SGL(@"Could not delete the file"), nil);
+        SGShowNotice(self, SGL(@"Could Not Delete the File"), SGL(@"Try again, or delete it in the Files app, in Spotify's folder."));
         return;
     }
     if ([name isEqualToString:SGDSPString(fileKeyOf(_kind))]) SGDSPSetString(fileKeyOf(_kind), @"");
@@ -248,18 +242,27 @@ static UITableViewCell *tiledCell(UITableView *table, NSString *title, NSString 
     NSURL *url = urls.firstObject;
     if (!url) return;
     if (![SGDSPFileExtensions(_kind) containsObject:url.pathExtension.lowercaseString]) {
-        SGShowNotice(self, SGL(@"Not a file this effect takes"), [NSString stringWithFormat:SGL(@"Pick a %@ file."), extensionList(_kind)]);
+        // Once the picker is gone, as the page presents nothing until then.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGShowNotice(self, SGL(@"Not a File This Effect Takes"), [NSString stringWithFormat:SGL(@"Pick a %@ file."), extensionList(self->_kind)]);
+        });
         return;
     }
-    NSError *error = nil;
-    NSString *name = SGDSPImportFile(_kind, url, &error);
-    if (!name) {
-        SGShowNotice(self, SGL(@"Could not import the file"), error.localizedDescription);
-        return;
-    }
-    SGDSPSetString(fileKeyOf(_kind), name);
-    _files = SGDSPLibraryFiles(_kind);
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationFade];
+    // An impulse response can be many megabytes, so it is copied in off the main thread.
+    SGDSPFileKind kind = _kind;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        NSString *name = SGDSPImportFile(kind, url, &error);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!name) {
+                SGShowNotice(self, SGL(@"Could Not Import the File"), error.localizedDescription);
+                return;
+            }
+            SGDSPSetString(fileKeyOf(kind), name);
+            self->_files = SGDSPLibraryFiles(kind);
+            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationFade];
+        });
+    });
 }
 
 @end
@@ -285,6 +288,7 @@ typedef NS_ENUM(NSInteger, SGGraphicEqRow) {
 
 @implementation SGDSPGraphicEqEditor {
     UITextView *_text;
+    NSString *_stored;   // the text as the page took it from the settings
     UIView *_intro;
 }
 
@@ -317,7 +321,15 @@ typedef NS_ENUM(NSInteger, SGGraphicEqRow) {
     _text.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
     _text.accessibilityLabel = @"GraphicEQ";
     _text.delegate = self;
-    _text.text = SGDSPString(SGKeyDSPGraphicEqNodes);
+    _text.text = _stored = SGDSPString(SGKeyDSPGraphicEqNodes);
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(outputsChanged) name:SGAutoEqOutputsChangedNotification object:nil];
+}
+
+// Another output brought its own curve: the page shows it, unless the user has written something meanwhile.
+- (void)outputsChanged {
+    if (![_text.text isEqualToString:_stored]) return;
+    _text.text = _stored = SGDSPString(SGKeyDSPGraphicEqNodes);
+    [self reloadSave];
 }
 
 - (void)viewWillLayoutSubviews {
@@ -353,18 +365,26 @@ typedef NS_ENUM(NSInteger, SGGraphicEqRow) {
         [cell.contentView addSubview:_text];
         return cell;
     }
-    if (path.section == 3) return tiledCell(table, @"AutoEq", SGL(@"GraphicEQ files for thousands of headphones"), @"safari", nil);
+    if (path.section == 3) {
+        UITableViewCell *cell = actionCell(table, @"AutoEq", SGL(@"GraphicEQ files for thousands of headphones"), NO);
+        cell.accessoryView = SGOutsideArrow();
+        return cell;
+    }
     switch (path.row) {
         case SGGraphicEqSave: {
             BOOL edited = [self edited];
-            UITableViewCell *cell = tiledCell(table, SGL(@"Save"), SGL(edited ? @"Use the text above" : @"Nothing changed"), @"checkmark", edited ? nil : SGGrey());
-            cell.accessibilityTraits = edited ? UIAccessibilityTraitButton : UIAccessibilityTraitButton | UIAccessibilityTraitNotEnabled;
+            UITableViewCell *cell = actionCell(table, SGL(@"Save"), SGL(edited ? @"Use the text above" : @"Nothing changed"), NO);
+            if (edited) return cell;
+            UIListContentConfiguration *content = (UIListContentConfiguration *)cell.contentConfiguration;
+            content.textProperties.color = SGGrey();
+            cell.contentConfiguration = content;
+            cell.accessibilityTraits = UIAccessibilityTraitButton | UIAccessibilityTraitNotEnabled;
             return cell;
         }
         case SGGraphicEqPaste:
-            return tiledCell(table, SGL(@"Paste"), SGL(@"Replace the text with what you copied, and use it"), @"doc.on.clipboard", nil);
+            return actionCell(table, SGL(@"Paste"), SGL(@"Replace the text with what you copied, and use it"), NO);
         default:
-            return tiledCell(table, SGL(@"Reset"), SGL(@"Back to flat"), @"arrow.counterclockwise", nil);
+            return actionCell(table, SGL(@"Reset"), SGL(@"Back to flat"), YES);
     }
 }
 
@@ -381,25 +401,29 @@ typedef NS_ENUM(NSInteger, SGGraphicEqRow) {
     if (path.section != 2) return;
     if (path.row == SGGraphicEqSave) [self save:_text.text];
     else if (path.row == SGGraphicEqPaste) [self save:UIPasteboard.generalPasteboard.string];
-    else [self save:kFlatGraphicEq];
+    else SGAskToErase(SGL(@"Reset the Graphic EQ?"), SGL(@"Its text is replaced and the curve goes back to flat."), SGL(@"Reset"), ^{ [self save:kFlatGraphicEq]; });
 }
 
 - (void)save:(NSString *)text {
     NSString *line = SGDSPGraphicEqLine(text);
     if (!line) {
-        SGShowNotice(self, SGL(text.length ? @"Not a GraphicEQ line" : @"Nothing to paste"),
-                     SGL(@"It starts with \"GraphicEQ:\", then pairs of a frequency and a gain: GraphicEQ: 20 -1.2; 21 -1.1; …"));
+        SGShowToast(SGL(text.length ? @"Not a GraphicEQ line" : @"Nothing to paste"),
+                    SGL(@"It starts with \"GraphicEQ:\", then pairs of a frequency and a gain: GraphicEQ: 20 -1.2; 21 -1.1; …"));
         return;
     }
     [_text resignFirstResponder];
     // Text of one's own is no longer the headphone's correction the Headphones row names.
     if (![line isEqualToString:SGDSPString(SGKeyDSPGraphicEqNodes)]) SGDSPSetString(SGKeyDSPGraphicEqHeadphone, @"");
     SGDSPSetString(SGKeyDSPGraphicEqNodes, line);
-    _text.text = line;
-    [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:SGGraphicEqSave inSection:2]] withRowAnimation:UITableViewRowAnimationNone];
+    _text.text = _stored = line;
+    [self reloadSave];
 }
 
 - (void)textViewDidChange:(UITextView *)textView {
+    [self reloadSave];
+}
+
+- (void)reloadSave {
     [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:SGGraphicEqSave inSection:2]] withRowAnimation:UITableViewRowAnimationNone];
 }
 

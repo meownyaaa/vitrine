@@ -1,10 +1,10 @@
 // AirPods gestures: CMHeadphoneMotionManager's attitudes fed to SGHeadDetector while the switch is on and
 // Spotify plays, or while the page records, tries or holds the motion, and each gesture's action done to
 // Spotify's player. The same manager's motion goes to the features listening through SGHeadMotionListen
-// (Sing's spatial voice), and keeps running for them with the switch off; the detector is fed only while
+// (Karaoke's stage), and keeps running for them with the switch off; the detector is fed only while
 // the gestures want it.
 //
-// The actions are the player's own commands (Headers/SPTPlayer.h) on SGKaraokePlayer, the ones the Live
+// The actions are the player's own commands (Headers/SPTPlayer.h) on SGPlayer(), the ones the Live
 // Activity's control menu sends: seekTo:, pause: and resume:, skipToNextTrackWithOptions: and
 // skipToPreviousTrackWithOptions:, setShufflingContext:, and setRepeatingContext: with setRepeatingTrack:.
 // Like adds the playing track to the collection, which for a track is Liked Songs, through
@@ -29,7 +29,6 @@
 #import <CoreMotion/CoreMotion.h>
 #import <os/lock.h>
 #import "Core/SGCore.h"
-#import "Shared/Lyrics/Lyrics.h"
 #import "Shared/Player/PlayerState.h"
 #import "HeadGestures.h"
 
@@ -150,7 +149,7 @@ static AVAudioPlayer *cuePlayer(SGHeadCue cue) {
         for (NSUInteger i = 0; i < sounds.count; i++) {
             NSError *error = nil;
             players[i] = [[AVAudioPlayer alloc] initWithData:tones(sounds[i]) error:&error];
-            if (!players[i]) SGLog(@"head gestures: no cue player, the system sound instead: %@", error);
+            if (!players[i]) SGLog(@"head gestures: no cue player, the system sound instead: %@", SGErrorCode(error));
             [players[i] prepareToPlay];
         }
     });
@@ -204,9 +203,9 @@ BOOL SGLikePlayingTrack(void) {
 // Whether it was sent: the player answers later, if at all.
 static BOOL perform(SGHeadAction action) {
     if (action == SGHeadActionLike) return SGLikePlayingTrack();
-    id<SPTPlayer> player = SGKaraokePlayer();
-    SPTPlayerState *state = [player respondsToSelector:@selector(state)] ? player.state : nil;
-    if (!state) {
+    id<SPTPlayer> player = SGPlayer();
+    SPTPlayerState *state = SGPlayerState();
+    if (!player || !state) {
         SGLog(@"head gestures: no player for action %ld", (long)action);
         return NO;
     }
@@ -236,8 +235,8 @@ static BOOL perform(SGHeadAction action) {
         case SGHeadActionRepeat:
             // Off, then the playlist or album, then the track, then off again, the way Spotify's button goes.
             if (state.options.repeatingTrack) {
-                [player setRepeatingTrack:NO];
                 [player setRepeatingContext:NO];
+                [player setRepeatingTrack:NO];
             } else if (state.options.repeatingContext) {
                 [player setRepeatingTrack:YES];
             } else {
@@ -513,7 +512,7 @@ double SGHeadGesturesLearnFrom(NSArray<NSData *> *motions, SGHeadAxis axis) {
 @end
 
 %ctor {
-    %init;
+    %init(_TtC23Collection_PlatformImpl27CollectionPlatformMigration = SGFindClass(@"_TtC23Collection_PlatformImpl27CollectionPlatformMigration"));   // not in 9.2
     SGRequireClasses(@[@"SPTCollectionPlatformImplementation", @"_TtC23Collection_PlatformImpl22CollectionPlatformImpl"]);
     static SGHeadGesturesObserver *observer;
     observer = [SGHeadGesturesObserver new];

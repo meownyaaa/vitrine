@@ -48,7 +48,7 @@ static UIView *keptIn(UIView *content) {
     SGForEachView(kept, ^(UIView *v) {
         if (![v isKindOfClass:UILabel.class]) return;
         UILabel *label = (UILabel *)v;
-        if (![label.textColor isEqual:SGRTertiary()]) label.textColor = SGRTertiary();
+        if (![label.textColor isEqual:SGRPageSecondary()]) label.textColor = SGRPageSecondary();
     });
     return kept;
 }
@@ -58,9 +58,7 @@ static UIView *keptIn(UIView *content) {
 static void settle(UICollectionViewCell *cell, CGFloat natural, CGFloat lead) {
     UIView *content = cell.contentView;
     objc_setAssociatedObject(cell, &kSettledKey, @[@(natural), @(lead)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (content.autoresizingMask & UIViewAutoresizingFlexibleHeight) content.autoresizingMask &= ~UIViewAutoresizingFlexibleHeight;
-    CGRect frame = CGRectMake(0, lead, cell.bounds.size.width, natural);
-    if (!CGRectEqualToRect(content.frame, frame)) content.frame = frame;
+    SGRHoldContent(cell, CGRectMake(0, lead, cell.bounds.size.width, natural));
     BOOL dropped = lead == 0;
     if (content.hidden != dropped) content.hidden = dropped;
     if (!cell.clipsToBounds) cell.clipsToBounds = YES;
@@ -70,9 +68,7 @@ static void settle(UICollectionViewCell *cell, CGFloat natural, CGFloat lead) {
 static void unsettle(UICollectionViewCell *cell) {
     UIView *content = cell.contentView;
     objc_setAssociatedObject(cell, &kSettledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    SGRAlbumRemoveNote(cell);
-    content.autoresizingMask |= UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    content.frame = cell.bounds;
+    SGRReleaseContent(cell);
     content.hidden = NO;
     cell.clipsToBounds = NO;
     cell.accessibilityElementsHidden = NO;
@@ -188,6 +184,14 @@ static void logOnce(NSString *what) {
         if (settled) unsettle(cell);
         return %orig;
     }
+    // Every dropped cell near the screen is asked for its size on every pass. While it holds the same content at the
+    // same width (prepareForReuse unsettles it) the answer is still 0, without Spotify measuring the carousel again.
+    if (settled && settled[1].doubleValue == 0 && cell.contentView.bounds.size.width == attributes.size.width &&
+        !keptIn(content) && !shown(cell, content, attributes.indexPath, NO)) {
+        UICollectionViewLayoutAttributes *zero = [attributes copy];
+        zero.size = CGSizeMake(zero.size.width, 0);
+        return zero;
+    }
     // A kept cell is measured from the top and settled again below: content settle() moved down its lead measures
     // that much taller on every pass, and the collection view asks again until the answer holds still. Only the
     // lead is undone; a dropped cell's content is never squeezed to the cell's 0 (see the top of the file).
@@ -202,10 +206,7 @@ static void logOnce(NSString *what) {
     if (kept) {
         shown(cell, content, attributes.indexPath, YES);
         settle(cell, natural, kLead);
-        BOOL counts = [kept.accessibilityIdentifier isEqualToString:@"Album.ConsumptionExperience"];
-        CGFloat note = counts ? SGRAlbumNoteRoom(cell, result.size.width) : 0;
-        if (note == 0) SGRAlbumRemoveNote(cell);
-        result.size = CGSizeMake(result.size.width, natural + kLead + note);
+        result.size = CGSizeMake(result.size.width, natural + kLead);
         logOnce(@"the album's own line and its copyright kept under the tracks");
     } else if (shown(cell, content, attributes.indexPath, NO)) {
         if (settled) unsettle(cell);
@@ -219,11 +220,15 @@ static void logOnce(NSString *what) {
 }
 
 - (void)layoutSubviews {
-    %orig;
     NSArray<NSNumber *> *settled = objc_getAssociatedObject(self, &kSettledKey);
-    if (!settled) return;
+    if (settled && SGRContentHeld((UICollectionViewCell *)self)) SGRClearCellPaint((UIView *)self);   // AlbumField.x's pass may be under the one left out
+    else %orig;
+    if (!settled) {
+        // A section kept, its switch off.
+        if (isFooterContent(((UICollectionViewCell *)self).contentView.subviews.firstObject) && SGRAlbumPageOf((UIView *)self)) SGRLiftGrays((UIView *)self);
+        return;
+    }
     settle((UICollectionViewCell *)self, settled[0].doubleValue, settled[1].doubleValue);
-    SGRAlbumLayNote((UICollectionViewCell *)self, settled[0].doubleValue + settled[1].doubleValue);
 }
 
 - (void)prepareForReuse {

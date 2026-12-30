@@ -46,8 +46,7 @@ NSNotificationName const SGLyricsSourceChosenNotification = @"harness.sourceChos
 NSString *SGKaraokePlayingTrack(void) { return nil; }
 id SGLyricsKeptAnswer(NSString *trackID) { return nil; }
 SGLyricsQuery *SGLyricsQueryFor(NSString *trackID) { return [SGLyricsQuery new]; }
-NSString *SGLyricsChosenSource(NSString *trackID) { return nil; }
-void SGLyricsDropChoice(NSString *trackID, NSString *key) {}
+void SGLyricsForgetChoice(NSString *trackID) {}
 
 // The index is built off the main thread and the change is posted after it: every import and delete is waited
 // for, as the lyrics engine waits for the notification.
@@ -76,7 +75,7 @@ static BOOL delete(NSString *name) {
 }
 
 static NSURL *fileNamed(NSString *name, NSData *data) {
-    NSURL *url = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:name];
+    NSURL *url = [[NSURL fileURLWithPath:NSHomeDirectory()] URLByAppendingPathComponent:name];   // a home of its own (build.sh)
     [data writeToURL:url atomically:YES];
     return url;
 }
@@ -89,7 +88,10 @@ int main(void) {
     @autoreleasepool {
         NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         [NSFileManager.defaultManager removeItemAtPath:[documents stringByAppendingPathComponent:@"Vitrine/Lyrics"] error:nil];
-        [NSUserDefaults.standardUserDefaults removeObjectForKey:SGKeyImportedLRCLinks];
+        // A link from a settings file made by hand, to a file outside the folder, is no link.
+        NSString *crafted = @"spotify:local:A:B:C:1";
+        [NSUserDefaults.standardUserDefaults setObject:@{crafted: @"../outside.lrc"} forKey:SGKeyImportedLRCLinks];
+        CHECK(!SGImportedLRCLinkedTo(crafted) && !SGDeleteImportedLRC(@"..") && !SGDeleteImportedLRC(@"../outside.lrc"));
         sg_order = @[@"lrclib"];
         sg_refetched = [NSMutableArray array];
         [NSNotificationCenter.defaultCenter addObserverForName:SGImportedLRCDidChangeNotification object:nil queue:nil
@@ -98,7 +100,7 @@ int main(void) {
 
         // Refusals: empty, too large, no "]".
         CHECK(!import(lrc(@"empty.lrc", @""), nil, &error) && error);
-        CHECK(!import(fileNamed(@"big.lrc", [NSMutableData dataWithLength:1024 * 1024 + 1]), nil, &error));
+        CHECK(!import(fileNamed(@"big.lrc", [NSMutableData dataWithLength:1024 * 1024 + 1]), nil, &error) && [error.localizedDescription containsString:@"1 MB"]);
         CHECK(!import(lrc(@"words.lrc", @"just some words"), nil, &error));
         CHECK(SGImportedLRCFiles().count == 0);
 
@@ -143,7 +145,7 @@ int main(void) {
 
         CHECK(delete(plain));
         CHECK(!SGImportedLRCLinkedTo(other) && !SGImportedLRCFor(other, nil, nil));
-        CHECK(![[NSUserDefaults.standardUserDefaults dictionaryForKey:SGKeyImportedLRCLinks] count]);
+        CHECK([[NSUserDefaults.standardUserDefaults dictionaryForKey:SGKeyImportedLRCLinks].allKeys isEqual:@[crafted]]);
 
         NSString *utf16 = import(fileNamed(@"wide.lrc", [@"[ti:Wide]\n[00:02.00]wide" dataUsingEncoding:NSUTF16StringEncoding]), nil, &error);
         NSString *kept = [NSString stringWithContentsOfFile:[documents stringByAppendingPathComponent:[@"Vitrine/Lyrics" stringByAppendingPathComponent:utf16]]

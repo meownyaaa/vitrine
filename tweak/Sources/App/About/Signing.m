@@ -62,19 +62,31 @@ static void showFix(void) {
         @"Why: this build is installed as %@ but signed under the App ID %@. iOS opens the now "
         @"playing card by the App ID, so it asks for an app that is not there. Nothing else in the "
         @"mod is affected."), appID, bundleID, appID];
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:SGL(@"The lock screen cannot open Spotify")
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:SGL(@"The Lock Screen Cannot Open Spotify")
                                                                   message:message
                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [sheet addAction:[UIAlertAction actionWithTitle:SGL(@"Copy the bundle id") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [sheet addAction:[UIAlertAction actionWithTitle:SGL(@"Copy the Bundle ID") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         UIPasteboard.generalPasteboard.string = appID;
     }]];
-    if (SGRepoURL) [sheet addAction:[UIAlertAction actionWithTitle:SGL(@"Read more") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    if (SGRepoURL) [sheet addAction:[UIAlertAction actionWithTitle:SGL(@"Read More") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         SGOpenURL([SGRepoURL stringByAppendingString:@"#signing"]);
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:SGL(@"OK") style:UIAlertActionStyleCancel handler:nil]];
     // Shown at launch too, over whatever is on top, where the alert would take the system's style.
     SGPresentDark(sheet);
-    [top presentViewController:sheet animated:YES completion:nil];
+    // Recorded once it is up: a launch can end, at the tour's restart, before the held sheet is ever shown.
+    [top presentViewController:sheet animated:YES completion:^{
+        [NSUserDefaults.standardUserDefaults setObject:appID forKey:kWarned];
+    }];
+}
+
+// At launch, once the screen is free: a sheet presented from an alert of Spotify's goes with it. After `tries` seconds
+// the next launch has it, and the row says it meanwhile.
+static void showFixWhenClear(NSInteger tries) {
+    // The welcome tour has the screen; it shows the fix when it goes.
+    if (SGOnboardingShowing()) sg_fixPending = YES;
+    else if (!SGIsAlertController(SGTopController())) showFix();
+    else if (tries > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ showFixWhenClear(tries - 1); });
 }
 
 SGModRow *SGSigningWarningRow(void) {
@@ -93,7 +105,6 @@ void SGCheckSigningOnce(void) {
     SGLog(@"signing: installed as %@ but signed under %@; the now playing card cannot open this build",
           NSBundle.mainBundle.bundleIdentifier, appID);
     if ([[store stringForKey:kWarned] isEqualToString:appID]) return;
-    [store setObject:appID forKey:kWarned];
 
     // The first activation, plus a moment for Spotify's own start-up screens to get out of the way.
     __block id token = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -101,11 +112,7 @@ void SGCheckSigningOnce(void) {
                                                                        queue:nil
                                                                   usingBlock:^(NSNotification *note) {
         [NSNotificationCenter.defaultCenter removeObserver:token];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            // The welcome tour has the screen; it shows the fix when it goes.
-            if (SGOnboardingShowing()) sg_fixPending = YES;
-            else showFix();
-        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ showFixWhenClear(20); });
     }];
 }
 
@@ -148,20 +155,17 @@ BOOL SGSigningWeekLong(void) {
     return created && expires && [expires timeIntervalSinceDate:created] < 8 * 24 * 60 * 60;
 }
 
-// The row's value has little room, so it is the day; a week-long profile, which runs out at an hour of
-// a day this week, gives the hour under the title.
+// The day; a week-long profile, which runs out at an hour of a day this week, has the hour after it.
 SGModRow *SGSigningExpiryRow(void) {
     NSDate *expires = expiry();
     if (!expires) return nil;
     BOOL week = SGSigningWeekLong();
     NSDateFormatter *day = [NSDateFormatter new];
-    if (week) [day setLocalizedDateFormatFromTemplate:@"EEEMMMd"];   // "Mon, Oct 12"
+    if (week) [day setLocalizedDateFormatFromTemplate:@"EEEMMMdjmm"];   // "Mon, Oct 12 at 2:32 PM"
     else day.dateStyle = NSDateFormatterMediumStyle;                 // "Oct 6, 2027"
     NSString *value = [day stringFromDate:expires];
     SGModRow *row = SGStatRow(@"Signed until", ^NSString *{ return value; });
-    if (week) row.subtitle = [NSString stringWithFormat:SGL(@"At %@. A free Apple ID signs for 7 days."),
-                              [NSDateFormatter localizedStringFromDate:expires dateStyle:NSDateFormatterNoStyle
-                                                             timeStyle:NSDateFormatterShortStyle]];
+    if (week) row.subtitle = @"A free Apple ID signs for 7 days.";
     return row;
 }
 

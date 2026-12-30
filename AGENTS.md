@@ -49,21 +49,13 @@ Spotify's flag table from the IPA it builds, and again when the version changes.
 | `Shared/` | behavior and data, either look | none |
 | `Native/` | Spotify's screens tweaked | `if (!SGNativeUI()) return;` |
 | `Redesigned/` | the redesign (`Kit/` + parts) | `if (!SGRedesignedUI()) return;` |
-| `App/` | Mod Settings root and combined pages, Mod page, tour | none |
+| `App/` | Mod Settings root and combined pages, About page, tour | none |
 | `Core/`, `Settings/`, `Headers/`, `Diagnostics/` | infrastructure | none |
 
 Rules:
 
 - Imports run one way: `Core <- Settings <- Shared <- Native | Redesigned <- App`. Native and
-  Redesigned never import each other. `scripts/check-layers.sh` runs before every build and on every pull
-  request, and fails on a violation, or on a `%ctor` in `Native/` or `Redesigned/` that does not open with
-  its gate from the table above. Don't work around it. `scripts/check-traps.sh` runs at the same two times and
-  fails on four mistakes a script can find, which the timer bullet and Known traps under "Working on it"
-  explain: a main-queue observer of a notification other threads may post, a repeating timer with no
-  tolerance, `alloc`/`init` sent through a cast `objc_msgSend` and left to ARC, and a display link capped at
-  60 Hz. A deliberate exception says why in a comment on the line before: `// posted on main: <who posts it>`
-  for a notification only ever posted on the main thread, `// timer: exact (<why>)`, `// alloc: <why>` or
-  `// display link: 60 Hz (<why>)`.
+  Redesigned never import each other.
 - Change one look without touching the other. When both need the same thing, each side keeps its own
   copy under its own names (`SG…` native, `SGR…` redesign) and its own keys. Examples are the tab bar
   composition and editor, AMOLED and the accent color. Don't merge copies back into
@@ -75,6 +67,47 @@ Rules:
 - Keys start with `spotifyglass.` (redesign-only ones with `spotifyglass.redesign.`). Switches are
   read live through the `Core/SGPrefs.m` memo, but Redesigned UI and any feature whose `%ctor` installs
   its hooks only when it is on take effect at the next launch.
+
+## Rules and what enforces them
+
+`make check` runs the checks below on any machine, `make check-harnesses` the harnesses that run on a Mac with Theos.
+`scripts/check-harnesses.sh <folder>...` runs or builds those that a change touched, simulator apps too. Every build
+runs the source checks first, and every pull request runs both. An error names what to use instead. Don't work around a check.
+
+| Rule | Enforced by |
+|---|---|
+| Imports run one way between the layers | `scripts/check-layers.sh` |
+| A `%ctor` in `Native/` or `Redesigned/` opens with its gate; no other load-time code there | `scripts/check-layers.sh` |
+| Settings keys use the mod's prefixes | `scripts/check-layers.sh` |
+| A setting that holds a list or a dictionary has its shape in `App/About/ImportShape.m`, or is this install's own (`SGPrefsKeyIsInstallState`) | `scripts/check-settings.py` |
+| No main-queue observer of a notification another thread may post | `scripts/check-traps.sh` |
+| A repeating timer has a tolerance | `scripts/check-traps.sh` |
+| `alloc`/`init` through a cast `objc_msgSend` ends in `CFBridgingRelease` | `scripts/check-traps.sh` |
+| No display link is capped at 60 Hz | `scripts/check-traps.sh` |
+| A screen of the mod goes through `SGPresentDark` before it is presented | `scripts/check-traps.sh`; `SGPresentAfterMenu` and `SGShowNotice` do it themselves |
+| The log names no file of the user's and prints no `NSError`: `SGErrorCode(error)` (`Core/SGLog.h`), a count or an extension. Share diagnostics hands the log on | `scripts/check-traps.sh`; `SGLog` takes the address of a local file (`spotify:local:…`) out of a line itself, and a song's title, artist or album goes through `SGLogName`, `SGTrackLogName` or `SGLyricsLogName`, which leave out a local file's |
+| Text the user sees or VoiceOver speaks goes through `SGL` and has a line in every language table | `scripts/check-languages.py` and `scripts/check-mistakes.py`, for text written in a call or a property they know; not for text that comes through a variable or a function |
+| An ivar is not read through a pointer that was weak and may be nil | `scripts/check-mistakes.py`, where no test of the pointer comes before in the block |
+| What is laid out or found by x asks for the layout direction, for Arabic and Hebrew | `scripts/check-mistakes.py`, for a file that never asks; each frame, and a control's VoiceOver name and state: nothing |
+| A repeating timer or a display link says why no event will do and what ends it: `// repeats: <why>; ends <when>` on the line before | `scripts/check-mistakes.py`; not for a `dispatch_after` that starts itself again |
+| An SF Symbol that iOS 16.1 lacks is not asked for there, or `// symbol: <why>` stands on the line before | `scripts/check-mistakes.py` on a Mac, whose macOS lists the symbols; not for a name put together at run time |
+| What is kept of one account's listening is kept with `SGAccount()` and listed in `accounts` (`SGPrefsKeyIsInstallState`) | `scripts/check-mistakes.py`, for the keys listed there |
+| A fix to `ContextMenu.x` or `ContextMenuNative26.x`, or to the native `Album.x` or `Artist.x`, is in both | `scripts/check-change.py` warns, for functions of the same name; other copies: nothing |
+| A name that the iOS 26 SDK lacks (GitHub builds with it) is declared in the file that uses it, behind its `@available` | `scripts/check-sdk.sh`, on a Mac with the macOS 26 SDK in its Command Line Tools; not for the Live Activity's extension. Else only the build job of a pull request |
+| Nothing that may be nil goes where nil may not, such as a font descriptor or a dictionary's value | `scripts/check-nullable.py`, from the warnings of `check-sdk.sh` and of GitHub's build; not for a nil that goes through a local variable or a function of ours first, as neither says that it may be nil |
+| A harness builds after a change to the sources it compiles | `scripts/check-harnesses.sh` |
+| An alert after a file or photo picker waits for the picker: `SGShowNotice` or `SGPresentAfterMenu` | nothing |
+| An answer that comes late is dropped when the song, page or account it was asked for is gone, and a failed request is not kept or shown as "nothing found" | `SGAsk` (`Core/SGAsked.h`) does both, for what its question names: ask through it, with `SGAccount()` in the question where the answer is the account's. Nothing for a request made without it |
+| What saves only when Spotify ends or leaves the front saves at `SGWillRestartNotification` too (a restart from the settings sends neither), and has it on disk when its observer returns | `harness/restart/` for the files it builds |
+| No pull request is merged while GitHub's newest finished check of one is red, unless its own has passed | `scripts/merge-gate.sh`, called by a script before it merges, and by a Claude Code hook (`.claude/hooks/merge-gate.py`) when an agent types the merge; the hook lets the third try of a merge through |
+| Many cells are not hidden with a height of 0, since the list then builds them all at once: take them out of the data | nothing |
+
+A deliberate exception to a rule of `check-traps.sh` says why in a comment on the line before:
+`// posted on main: <who posts it>`, `// timer: exact (<why>)`, `// alloc: <why>`, `// display link: 60 Hz (<why>)`,
+`// appearance: <why not dark>` or `// logged: <why it is safe>`. A timer that repeats says `// repeats:` as well, above that line.
+The cases that were there before the rules of `scripts/check-mistakes.py` are in `scripts/known-mistakes.txt`, which only gets shorter: run the
+script with `--fixed` after you correct one. `scripts/known-nullable.txt` is the same for `check-nullable.py`, a count for each file. A new exception is a maintainer's to agree to, and ends on a date: `// allowed <rule> until 2027-03-01: <why>, <who agreed>` at the end of the
+line. The other rules have no exception. When a mistake happens a second time, add its rule here with a check that fails on it.
 
 ## Working on it
 
@@ -90,6 +123,7 @@ Rules:
 - Look at Spotify's views through recorded trees (`make session` records clean ones into
   `trees/clean/`) before hooking anything. Prove every class and selector against the tree or the binary.
 - Device log: `make log` (`[spotifyglass]` lines).
+- Before a test on a phone or a simulator, read `.claude/rules/device-testing.md`: test songs, taps in menus, the saved log.
 - Releases: Release Please (`.github/workflows/release.yml`). Commit as `feat:` / `fix:` / `perf:` (they bump
   `version.txt` and fill `CHANGELOG.md`; `chore:`, `refactor:` and `docs:` stay out). Merging its
   release PR tags `vX.Y.Z` and builds the tweak to check it compiles; nothing is attached. Never edit `version.txt` by hand.
@@ -123,8 +157,8 @@ Rules:
   returns for every other list. The `CALayer -setBackgroundColor:` hook in `Redesigned/Kit/SGRRepaint.x` undoes
   Spotify's paint on areas the redesign made transparent, and walks the superviews to learn whether the layer is in
   one. A fully clear color needs no undoing, so the hook returns for it before the walk.
-- A block that observes `NSUserDefaultsDidChangeNotification` runs on every settings write in the app. Register it
-  with `queue:nil` (see Known traps), read the feature's setting on the posting thread, and dispatch to the main
+- A block that follows a setting runs on every settings write in the app. Register it with `SGObservePrefs`
+  (`Core/SGPrefs.h`), read the feature's setting on the posting thread, and dispatch to the main
   thread only when that setting has a new value, as in `Shared/AnimatedArtwork/LockScreenStar.x`.
 - Write a setting only when the new value differs from the stored one. Every write posts
   `NSUserDefaultsDidChangeNotification` and empties the memo in `Core/SGPrefs.m` through which the mod's settings
@@ -175,5 +209,7 @@ Rules:
   controller's own override does not reach it. ARC does not know that `init` consumes its receiver: calling
   `alloc`/`init` through a cast `objc_msgSend` over-releases when `init` returns another object, so do both on
   `void *` and hand the result to `CFBridgingRelease`. A Logos hook on an `init…` that returns another object
-  returns it with `CFBridgingRetain`, or the app crashes at launch. iOS 26's scroll edge effect blurs any header
+  returns it with `CFBridgingRetain`, or the app crashes at launch. `__weak` holds for the first pointer of a
+  declaration only: in `__weak UIView *a = x, *b = y;` `b` is strong, which kept every album page opened, so declare
+  each on a line of its own. iOS 26's scroll edge effect blurs any header
   that sits inside its own scroll view; hide that list's `topEdgeEffect` (`Redesigned/Player/PlayerScroll.x`).

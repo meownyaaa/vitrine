@@ -3,21 +3,24 @@
 
 // Each table is English text and its translation by turns, ended by 0 (Core/Languages/<code>.m).
 // scripts/check-languages.py holds them to one set of English lines and to the same format specifiers.
-extern const char *const SGLanguage_zh_Hans[], *const SGLanguage_nl[], *const SGLanguage_fr[], *const SGLanguage_de[],
-    *const SGLanguage_it[], *const SGLanguage_ja[], *const SGLanguage_ko[], *const SGLanguage_pt_BR[], *const SGLanguage_es[], *const SGLanguage_ru[], *const SGLanguage_vi[];
+extern const char *const SGLanguage_zh_Hans[], *const SGLanguage_zh_Hant[], *const SGLanguage_nl[], *const SGLanguage_fr[], *const SGLanguage_de[],
+    *const SGLanguage_it[], *const SGLanguage_ja[], *const SGLanguage_ko[], *const SGLanguage_pl[], *const SGLanguage_pt_BR[], *const SGLanguage_es[], *const SGLanguage_ru[], *const SGLanguage_vi[];
 
+// In the order the Settings language page lists them: by the name shown, the Latin alphabet first.
 static const struct { const char *code, *name, *english; const char *const *pairs; } kLanguages[] = {
-    {"zh-Hans", "简体中文", "Chinese, Simplified", SGLanguage_zh_Hans},
-    {"nl", "Nederlands", "Dutch", SGLanguage_nl},
-    {"fr", "Français", "French", SGLanguage_fr},
     {"de", "Deutsch", "German", SGLanguage_de},
-    {"it", "Italiano", "Italian", SGLanguage_it},
-    {"ja", "日本語", "Japanese", SGLanguage_ja},
-    {"ko", "한국어", "Korean", SGLanguage_ko},
-    {"pt-BR", "Português (Brasil)", "Portuguese, Brazil", SGLanguage_pt_BR},
     {"es", "Español", "Spanish", SGLanguage_es},
-    {"ru", "Русский", "Russian", SGLanguage_ru},
+    {"fr", "Français", "French", SGLanguage_fr},
+    {"it", "Italiano", "Italian", SGLanguage_it},
+    {"nl", "Nederlands", "Dutch", SGLanguage_nl},
+    {"pl", "Polski", "Polish", SGLanguage_pl},
+    {"pt-BR", "Português (Brasil)", "Portuguese, Brazil", SGLanguage_pt_BR},
     {"vi", "Tiếng Việt", "Vietnamese", SGLanguage_vi},
+    {"ru", "Русский", "Russian", SGLanguage_ru},
+    {"ja", "日本語", "Japanese", SGLanguage_ja},
+    {"zh-Hans", "简体中文", "Chinese, Simplified", SGLanguage_zh_Hans},
+    {"zh-Hant", "繁體中文", "Chinese, Traditional", SGLanguage_zh_Hant},
+    {"ko", "한국어", "Korean", SGLanguage_ko},
 };
 static const NSUInteger kLanguageCount = sizeof(kLanguages) / sizeof(kLanguages[0]);
 
@@ -39,9 +42,12 @@ NSString *SGLanguageName(NSString *code) {
     return i < 0 ? nil : @(kLanguages[i].name);
 }
 
-NSString *SGLanguageEnglishName(NSString *code) {
+NSString *SGLanguageTranslatedName(NSString *code) {
     NSInteger i = indexOf(code);
-    return i < 0 ? nil : @(kLanguages[i].english);
+    if (i < 0) return nil;
+    NSString *shown = SGLanguageInUse();
+    if ([shown isEqualToString:@"en"]) return @(kLanguages[i].english);
+    return [[NSLocale localeWithLocaleIdentifier:shown] localizedStringForLocaleIdentifier:code] ?: @(kLanguages[i].english);
 }
 
 NSString *SGLanguageOfSpotify(void) {
@@ -49,9 +55,14 @@ NSString *SGLanguageOfSpotify(void) {
     NSString *spotify = NSBundle.mainBundle.preferredLocalizations.firstObject;
     if (!spotify) return nil;
     if (indexOf(spotify) >= 0) return spotify;
-    // A regional form reads the table of its language. Chinese does not: the traditional script is another table.
-    NSString *language = [spotify componentsSeparatedByString:@"-"].firstObject;
-    if ([language isEqualToString:@"zh"]) return nil;
+    // A regional form reads the table of its language. Chinese keeps the scripts separate.
+    NSArray<NSString *> *parts = [spotify componentsSeparatedByString:@"-"];
+    NSString *language = parts.firstObject;
+    if ([language isEqualToString:@"zh"]) {
+        if (parts.count < 2) return nil;
+        NSString *scriptCode = [NSString stringWithFormat:@"zh-%@", parts[1]];
+        return indexOf(scriptCode) >= 0 ? scriptCode : nil;
+    }
     for (NSUInteger i = 0; i < kLanguageCount; i++) {
         NSString *code = @(kLanguages[i].code);
         if ([[code componentsSeparatedByString:@"-"].firstObject isEqualToString:language]) return code;
@@ -84,11 +95,53 @@ static void noteMissed(NSString *english) {
 }
 #endif
 
+static NSString *chosen(void) {
+    static NSString *code;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ code = SGString(SGKeyLanguage) ?: SGLanguageOfSpotify(); });
+    return code;
+}
+
+NSString *SGLanguageInUse(void) {
+    NSString *code = chosen();
+    return code && indexOf(code) >= 0 ? code : @"en";
+}
+
+NSLocale *SGLanguageLocale(void) {
+    static NSLocale *locale;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableDictionary *parts = [[NSLocale componentsFromLocaleIdentifier:SGLanguageInUse()] mutableCopy];
+        if (!parts[NSLocaleCountryCode]) parts[NSLocaleCountryCode] = NSLocale.currentLocale.countryCode;
+        locale = [NSLocale localeWithLocaleIdentifier:[NSLocale localeIdentifierFromComponents:parts]];
+    });
+    return locale;
+}
+
+NSString *SGLDuration(NSTimeInterval seconds, NSCalendarUnit units) {
+    NSDateComponentsFormatter *formatter = [NSDateComponentsFormatter new];
+    NSCalendar *calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    calendar.locale = SGLanguageLocale();
+    formatter.calendar = calendar;
+    formatter.unitsStyle = NSDateComponentsFormatterUnitsStyleAbbreviated;
+    formatter.allowedUnits = units;
+    formatter.zeroFormattingBehavior = NSDateComponentsFormatterZeroFormattingBehaviorDropAll;
+    return [formatter stringFromTimeInterval:round(MAX(0, seconds))];
+}
+
+NSString *SGLTimeSaved(NSTimeInterval seconds) {
+    seconds = round(seconds);
+    NSCalendarUnit units = seconds < 60 ? NSCalendarUnitSecond
+        : seconds < 3600 ? NSCalendarUnitMinute | NSCalendarUnitSecond
+        : seconds < 86400 ? NSCalendarUnitHour | NSCalendarUnitMinute : NSCalendarUnitDay | NSCalendarUnitHour;
+    return SGLDuration(seconds, units);
+}
+
 static NSDictionary<NSString *, NSString *> *table(void) {
     static NSDictionary *lines;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *code = SGString(SGKeyLanguage) ?: SGLanguageOfSpotify();
+        NSString *code = chosen();
 #if SG_DRIVER
         pseudo = [code isEqualToString:@"x-test"];
         if (pseudo) code = @"de";

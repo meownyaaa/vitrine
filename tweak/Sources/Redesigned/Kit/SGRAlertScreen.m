@@ -17,6 +17,8 @@ static const CGFloat kFieldHeight = 50;
 static const CGFloat kFieldTop = 15;
 static const CGFloat kSheetMargin = 8;
 static const CGFloat kSheetMaxWidth = 420;
+// The text follows the phone's text size up to here: the most a button and a field of these heights hold.
+#define kLargestText UIContentSizeCategoryExtraExtraExtraLarge
 
 typedef void (^SGRAlertHandler)(UIAlertAction *action);
 
@@ -87,7 +89,9 @@ static UIColor *destructiveRed(void) {
     [self addSubview:_label];
 
     BOOL bold = kind == SGRAlertKindDefault || kind == SGRAlertKindDefaultDestructive;
-    _label.font = [UIFont systemFontOfSize:17 weight:bold ? UIFontWeightSemibold : UIFontWeightMedium];
+    _label.font = SGRFont(UIFontTextStyleBody, bold ? UIFontWeightSemibold : UIFontWeightMedium, kLargestText);
+    _label.adjustsFontSizeToFitWidth = YES;   // a long title in large text
+    _label.minimumScaleFactor = 0.7;
 
     UIColor *accent = SGRAccent();
     switch (kind) {
@@ -157,7 +161,7 @@ static void *kEnabledContext = &kEnabledContext;
 // in front of it. No blur: a heavy veil hid the page and made the whole screen look like another one.
 static const CGFloat kScrimAlert = 0.3, kScrimSheet = 0.36;
 
-@interface SGRAlertScreen ()
+@interface SGRAlertScreen () <UIScrollViewDelegate>
 @property (nonatomic, strong) UIAlertController *alert;
 @end
 
@@ -166,6 +170,8 @@ static const CGFloat kScrimAlert = 0.3, kScrimSheet = 0.36;
     UIView *_dim;
     UIView *_panel;
     UIScrollView *_scroll;
+    UIScrollView *_rows;                   // a column's buttons but Cancel, scrolling when the screen is too low for them
+    UILongPressGestureRecognizer *_press;
     UILabel *_titleLabel;
     UILabel *_messageLabel;
     NSArray<UITextField *> *_fields;
@@ -305,11 +311,11 @@ static UILabel *textLabel(NSString *text, UIFont *font) {
     [_panel addSubview:_scroll];
 
     if (self.alert.title.length) {
-        _titleLabel = textLabel(self.alert.title, [UIFont systemFontOfSize:17 weight:UIFontWeightBold]);
+        _titleLabel = textLabel(self.alert.title, SGRFont(UIFontTextStyleBody, UIFontWeightBold, kLargestText));
         [_scroll addSubview:_titleLabel];
     }
     if (self.alert.message.length) {
-        _messageLabel = textLabel(self.alert.message, [UIFont systemFontOfSize:15 weight:UIFontWeightRegular]);
+        _messageLabel = textLabel(self.alert.message, SGRFont(UIFontTextStyleSubheadline, UIFontWeightRegular, kLargestText));
         [_scroll addSubview:_messageLabel];
     }
 
@@ -332,7 +338,7 @@ static UILabel *textLabel(NSString *text, UIFont *font) {
         }
         field.borderStyle = UITextBorderStyleNone;
         field.backgroundColor = UIColor.clearColor;
-        field.font = [UIFont systemFontOfSize:17];
+        field.font = SGRFont(UIFontTextStyleBody, UIFontWeightRegular, kLargestText);
         field.textColor = UIColor.whiteColor;
         field.tintColor = accent;
         field.keyboardAppearance = UIKeyboardAppearanceDark;
@@ -347,7 +353,12 @@ static UILabel *textLabel(NSString *text, UIFont *font) {
     }
 
     [self buildButtons];
-    for (SGRAlertButton *button in _buttons) [_panel addSubview:button];
+    _rows = [UIScrollView new];
+    _rows.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+    _rows.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    _rows.delegate = self;
+    [_panel addSubview:_rows];
+    for (SGRAlertButton *button in _buttons) [_horizontal || button == _cancelButton ? _panel : _rows addSubview:button];
 
     // Press, slide and lift: a button lights while the finger is on it and fires when it lifts there, as Telegram's
     // does. Begins only over a button, so the text fields and the scrolling text keep their own touches.
@@ -356,6 +367,7 @@ static UILabel *textLabel(NSString *text, UIFont *font) {
     press.allowableMovement = CGFLOAT_MAX;
     press.delegate = self;
     [_panel addGestureRecognizer:press];
+    _press = press;
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardChanged:) name:UIKeyboardWillChangeFrameNotification object:nil];
 }
@@ -432,13 +444,17 @@ static UILabel *textLabel(NSString *text, UIFont *font) {
     }
     CGFloat chrome = actionsTop + actionsHeight;
 
-    // Past the screen the content scrolls and the buttons stay.
+    // Past the screen the content scrolls and the buttons stay; a column too tall for the screen by itself scrolls too.
     CGFloat availableHeight;
     if (alertStyle) availableHeight = bounds.size.height - safe.top - MAX(safe.bottom, _keyboard) - 40;
     else availableHeight = bounds.size.height - safe.top - kSheetMargin * 2;
     CGFloat visibleContent = contentHeight;
     if (contentHeight + chrome > availableHeight) visibleContent = MAX(availableHeight - chrome, MIN(contentHeight, 120));
-    CGFloat height = visibleContent + chrome;
+    NSUInteger rows = _horizontal ? 0 : count - (_cancelButton ? 1 : 0);
+    CGFloat rowsHeight = rows ? kActionHeight * rows + kActionGap * (rows - 1) : 0;
+    CGFloat over = MAX(0, visibleContent + chrome - availableHeight);
+    CGFloat visibleRows = MAX(rowsHeight - over, MIN(rowsHeight, kActionHeight));
+    CGFloat height = visibleContent + chrome - (rowsHeight - visibleRows);
 
     _scroll.frame = CGRectMake(0, 0, width, visibleContent);
     _scroll.contentSize = CGSizeMake(width, contentHeight);
@@ -447,15 +463,20 @@ static UILabel *textLabel(NSString *text, UIFont *font) {
     CGFloat buttonsY = visibleContent + actionsTop;
     CGFloat full = width - kActionSide * 2;
     CGFloat half = (full - kActionGap) / 2;
-    CGFloat x = kActionSide;
+    CGFloat x = kActionSide, rowY = 0;
+    _rows.frame = CGRectMake(0, buttonsY, width, visibleRows);
+    _rows.contentSize = CGSizeMake(width, rowsHeight);
+    _rows.scrollEnabled = rowsHeight > visibleRows + 0.5;
+    if (rows) buttonsY += visibleRows + kActionGap;
     for (SGRAlertButton *button in _buttons) {
         if (_horizontal) {
-            button.frame = CGRectMake(x, buttonsY, half, kActionHeight);
+            button.frame = CGRectMake(SGRRightToLeft(self.view) ? width - x - half : x, buttonsY, half, kActionHeight);
             x += half + kActionGap;
+        } else if (button == _cancelButton) {
+            button.frame = CGRectMake(kActionSide, buttonsY + cancelGap, full, kActionHeight);
         } else {
-            if (button == _cancelButton) buttonsY += cancelGap;
-            button.frame = CGRectMake(kActionSide, buttonsY, full, kActionHeight);
-            buttonsY += kActionHeight + kActionGap;
+            button.frame = CGRectMake(kActionSide, rowY, full, kActionHeight);
+            rowY += kActionHeight + kActionGap;
         }
     }
 
@@ -497,12 +518,25 @@ static UILabel *textLabel(NSString *text, UIFont *font) {
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
     if (![gesture isKindOfClass:UILongPressGestureRecognizer.class]) return YES;
+    // A touch that stops the rows as they glide picks none of them.
+    if (_rows.decelerating && CGRectContainsPoint(_rows.frame, [gesture locationInView:_panel])) return NO;
     return [self buttonAt:[gesture locationInView:_panel]] != nil;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return gesture == _press && other == _rows.panGestureRecognizer;
+}
+
+// The finger scrolls the rows: it presses none of them.
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    _press.enabled = NO;
+    _press.enabled = YES;
 }
 
 - (SGRAlertButton *)buttonAt:(CGPoint)point {
     for (SGRAlertButton *button in _buttons) {
-        if (CGRectContainsPoint(button.frame, point)) return button;
+        if (button.superview == _rows && !CGRectContainsPoint(_rows.frame, point)) continue;
+        if (CGRectContainsPoint(button.bounds, [button convertPoint:point fromView:_panel])) return button;
     }
     return nil;
 }
@@ -545,6 +579,13 @@ static UILabel *textLabel(NSString *text, UIFont *font) {
     if (_cancelButton && _cancelButton.actionEnabled) [self performButton:_cancelButton];
 }
 
+// VoiceOver's two-finger scrub is Cancel, as in the system's alert.
+- (BOOL)accessibilityPerformEscape {
+    if (!_cancelButton.actionEnabled) return NO;
+    [self runCancel];
+    return YES;
+}
+
 - (BOOL)canBecomeFirstResponder {
     return YES;
 }
@@ -579,6 +620,7 @@ static UILabel *textLabel(NSString *text, UIFont *font) {
         if (self->_fields.count) [self->_fields.firstObject becomeFirstResponder];
         else [self becomeFirstResponder];
     }];
+    if (_rows.scrollEnabled) [_rows flashScrollIndicators];
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, _titleLabel ?: _messageLabel ?: _panel);
 }
 

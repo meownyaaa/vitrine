@@ -31,6 +31,7 @@
 #import <objc/message.h>
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
+#import "Redesigned/Pages/Pages.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
 #import "Shared/Navigation/Links.h"
 #import "Shared/Pixie/PixieDownloads.h"
@@ -46,7 +47,7 @@ static const CGFloat kBrightFrom = 0.45, kBrightScrimAlpha = 0.62;
 // A photo view narrower than this is a placeholder glyph, and a picture shorter than this one mid load.
 static const CGFloat kMinCover = 80, kMinHero = 120;
 // The collapsed ImageHeaderView, Spotify's navigation bar; the text fades out over the last kFade before it.
-static const CGFloat kBar = 100, kFade = 150;
+static const CGFloat kBar = 100, kFade = 150, kSidewaysBar = 78, kSidewaysFade = 100;
 
 static char kInfoKey, kHeroKey, kHeroHeightKey, kContainerHeightKey, kRowWatchedKey, kSizeKey;
 static char kTitleKey, kMetaKey, kPlayKey, kFollowKey, kArtworkKey, kMoreKey, kMoreButtonKey;
@@ -145,8 +146,8 @@ static NSString *trimmed(NSString *text) {
 static char kLogoNameKey, kPlayWatchKey, kLogoTokenKey;
 
 // The artist's own logo (Kit/SGRLogo.h) in place of the name, else Apple Music's logo for the artist, where Apple Music
-// has one. Asked once per name (a pick or a removal clears the memory); the catalog remembers Apple's
-// answer for the launch. Of the answers that come back only the newest is shown.
+// has one. Asked once per name (a pick or a removal clears the memory); the catalog keeps Apple's
+// answer. Of the answers that come back only the newest is shown.
 static NSString *artistIDOf(UIView *header);
 
 static void showLogo(SGRHeaderInfo *info, NSString *name, UIView *header) {
@@ -161,19 +162,19 @@ static void showLogo(SGRHeaderInfo *info, NSString *name, UIView *header) {
     id token = [NSObject new];
     objc_setAssociatedObject(info, &kLogoTokenKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     __weak SGRHeaderInfo *weakInfo = info;
-    void (^show)(UIImage *, NSString *) = ^(UIImage *logo, NSString *whose) {
+    void (^show)(SGRLogo *, NSString *) = ^(SGRLogo *logo, NSString *whose) {
         SGRHeaderInfo *shown = weakInfo;
         if (!shown || objc_getAssociatedObject(shown, &kLogoTokenKey) != token) return;
-        [shown showTitleImage:logo];
+        SGRShowLogo(shown, logo);
         if (logo) SGLog(@"redesign artist: %@ logo for %@", whose, name);
     };
     void (^apple)(void) = ^{
         CGFloat pixels = UIScreen.mainScreen.bounds.size.width * UIScreen.mainScreen.scale;
-        SGMotionArtistLogo(name, pixels, ^(UIImage *logo) { show(logo, @"Apple Music's"); });
+        SGMotionArtistLogo(name, pixels, ^(UIImage *logo) { show(logo ? [SGRLogo logoWithImage:logo] : nil, @"Apple Music's"); });
     };
     if (!artistID || !SGRHasLogo(artistID)) return apple();
     // A file that cannot be read leaves Apple's logo.
-    SGRLoadLogo(artistID, ^(UIImage *own) { if (own) show(own, @"the own"); else apple(); });
+    SGRLoadLogo(artistID, ^(SGRLogo *own) { if (own) show(own, @"the own"); else apple(); });
 }
 
 static NSString *firstText(UIView *root) {
@@ -192,6 +193,11 @@ static UIView *containerOf(UIView *header) {
         if (SGClassNamed(v.class, @"HeaderContainer")) return v;
     }
     return nil;
+}
+
+static id ivarNamed(UIView *view, const char *name) {
+    Ivar ivar = class_getInstanceVariable(view.class, name);
+    return ivar ? object_getIvar(view, ivar) : nil;
 }
 
 static NSString *artistIDOf(UIView *header) {
@@ -240,12 +246,14 @@ static NSString *artistIDOf(UIView *header) {
 - (void)sgr_placeForPull:(CGFloat)pull {
     UIView *host = self.superview;
     CGFloat overhang = self.window ? MIN(36, MAX(0, self.window.safeAreaInsets.top)) : 0;
-    if (overhang < 1 || !host || self.restHeight < 1 || host.bounds.size.width < 1) {
+    if (self.sideways || overhang < 1 || !host || self.restHeight < 1 || host.bounds.size.width < 1) {
         [super sgr_placeForPull:pull];
         return;
     }
-    CGRect placed = CGRectMake(0, -pull - overhang, host.bounds.size.width, self.restHeight + pull + overhang);
+    CGRect across = SGRCoverAcross(host);
+    CGRect placed = CGRectMake(CGRectGetMinX(across), -pull - overhang, across.size.width, self.restHeight + pull + overhang);
     if (!CGRectEqualToRect(self.frame, placed)) self.frame = placed;
+    SGRFadeUnderPlayer(self, host);
 }
 
 - (void)followArtwork:(UIImageView *)source {
@@ -330,8 +338,8 @@ static UIImageView *photoIn(UIView *artwork) {
 }
 
 // The picture from the top of the container down to `bottom`, which comes from the container at rest and only
-// ever grows, so it does not change size while the page loads or scrolls.
-static void applyHero(UIView *container, UIView *artwork, CGFloat bottom) {
+// ever grows, so it does not change size while the page loads or scrolls. On a phone on its side it is at `sideways` instead.
+static void applyHero(UIView *container, UIView *artwork, CGFloat bottom, CGRect sideways) {
     SGRArtistHero *hero = objc_getAssociatedObject(container, &kHeroKey);
     if (!hero) {
         hero = [[SGRArtistHero alloc] initWithFrame:CGRectZero];
@@ -340,6 +348,11 @@ static void applyHero(UIView *container, UIView *artwork, CGFloat bottom) {
     if (hero.superview != container) [container insertSubview:hero atIndex:0];
     else if (container.subviews.firstObject != hero) [container sendSubviewToBack:hero];
 
+    hero.sidewaysFrame = sideways;
+    if (!CGRectIsEmpty(sideways)) {
+        [hero followArtwork:photoIn(artwork)];
+        return;
+    }
     CGFloat height = [objc_getAssociatedObject(hero, &kHeroHeightKey) doubleValue];
     if (bottom > height + 0.5) {
         height = round(bottom);
@@ -384,12 +397,17 @@ static void applyHeader(UIView *header, BOOL full) {
     if (!full) full = !last || last.CGSizeValue.width != size.width || last.CGSizeValue.height == size.height;
     UIView *container = containerOf(header);
     UIView *artwork = SGRFindByIdentifier(header, @"Components.Header.UI.ArtworkImage", &kArtworkKey);
-    if (!container || !artwork || !SGRArtistPageOf(container)) return;
+    UIView *page = SGRArtistPageOf(container);
+    if (!container || !artwork || !page) return;
     objc_setAssociatedObject(header, &kSizeKey, [NSValue valueWithCGSize:size], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     UIView *bar = keepBar(header);
+    // Spotify's "AI Persona", in a plain view that has the tap; there only for such an artist, with Spotify's flag on
+    // (Shared/Flags/AIBadges.m). Looked for here, not through the whole header: this runs on every step of a scroll.
+    UIView *badge = nil;
     for (UIView *sub in header.subviews) {
         if (sub != bar) blank(sub);
+        if (!badge && [sub.subviews.firstObject.accessibilityIdentifier isEqualToString:@"ImageHeaderView.AiPersonaBadge"]) badge = sub;
     }
 
     SGRHeaderInfo *info = objc_getAssociatedObject(container, &kInfoKey);
@@ -419,6 +437,7 @@ static void applyHeader(UIView *header, BOOL full) {
         watch.info = info;
         objc_setAssociatedObject(info, &kPlayWatchKey, watch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         SGAddPlayerStateObserver(watch);
+        info.titleImageScaled = ^{ [weakHeader setNeedsLayout]; };
         // A long press of the name or the logo: choose an own logo, or remove it. Only where the logos are on.
         info.titleMenu = ^UIMenu *{
             NSString *artistID = weakHeader ? artistIDOf(weakHeader) : nil;
@@ -427,19 +446,31 @@ static void applyHeader(UIView *header, BOOL full) {
                 objc_setAssociatedObject(weakInfo, &kLogoNameKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
                 if (weakHeader) applyHeader(weakHeader, YES);
             };
-            return SGRLogoMenu(artistID, changed);
+            return SGRLogoMenu(artistID, weakInfo, changed);
         };
         info.trailingOffSymbol = @"person.badge.plus";
         info.trailingOnSymbol = @"person.fill.checkmark";
         objc_setAssociatedObject(container, &kInfoKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (info.superview != container) [container addSubview:info];
-    setFrame(info, container.bounds);
+    if (info.superview != container) {
+        [container addSubview:info];
+        if (SGRSideways(container)) [container setNeedsLayout];
+    }
+    SGRForgetSideways(header, ^{
+        objc_setAssociatedObject(container, &kContainerHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(objc_getAssociatedObject(container, &kHeroKey), &kHeroHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [info fadeUnderBarOf:nil];
+    });
+    BOOL sideways = SGRSideways(container);
+    info.leading = sideways;
+    setFrame(info, SGRHeaderRoom(container));
 
     UIView *title = SGRFindByIdentifier(header, @"Encore.AdaptiveTitle", &kTitleKey);
     UIView *listeners = SGRFindByIdentifier(header, @"Components.Header.UI.Metadata", &kMetaKey);
     NSString *name = firstText(title) ?: firstText(bar);
-    full |= [info showTitle:name creator:nil length:firstText(listeners) about:nil];
+    // The badge on the line under the name; a tap opens Spotify's explanation of it.
+    full |= [info showTitle:name creator:firstText(badge) length:firstText(listeners) about:nil];
+    [info showCreatorLink:badge];
     // Play's glyph and word are drawn in the field's color, which lands whenever the photo's has been read.
     UIColor *fieldColor = SGRArtistFieldColor(container);
     full |= ![fieldColor isEqual:info.handedPlayColor];
@@ -452,9 +483,13 @@ static void applyHeader(UIView *header, BOOL full) {
 
     // Collapsing, the text would pass over Spotify's bar with the name in it: it goes over the last kFade of
     // the collapse, from the header's own height, which this pass runs on every step of. More stays: it is
-    // outside the header and has nothing to pass over.
-    CGFloat alpha = MAX(0, MIN(1, (header.bounds.size.height - kBar) / kFade));
+    // outside the header and has nothing to pass over. Upright from iOS 26 on nothing fades: it goes under the shade of
+    // the page's own bar title (SGRBarTitle.h).
+    CGFloat alpha = MAX(0, MIN(1, (header.bounds.size.height - (sideways ? kSidewaysBar : kBar)) / (sideways ? kSidewaysFade : kFade)));
+    if (!sideways && !SGBelowiOS26()) alpha = 1;
     if (fabs(info.alpha - alpha) > 0.01) info.alpha = alpha;
+    if (sideways && alpha > 0) [info fadeUnderBarOf:page];
+    SGRBarTitleFollow(page, info, nil, !SGEnabled(SGRKeyArtistHideTabs));
 
     // The picture reaches to where the content's top is at rest, plus the name. The container keeps its
     // height as the header collapses, and only ever grows as the page loads. Not while the page is pulled down
@@ -466,8 +501,12 @@ static void applyHeader(UIView *header, BOOL full) {
         rest = container.bounds.size.height;
         objc_setAssociatedObject(container, &kContainerHeightKey, @(rest), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    CGFloat bottom = rest - SGRHeaderInfoBottom - [info contentHeightForWidth:container.bounds.size.width] + SGRHeaderInfoTitleRise;
-    applyHero(container, artwork, bottom);
+    CGFloat bottom = rest - SGRHeaderInfoBottom - [info contentHeightForWidth:SGRHeaderRoom(container).size.width] + SGRHeaderInfoTitleRise;
+    applyHero(container, artwork, bottom, SGRSidewaysCoverIn(container));
+    // The cover beside the text goes with it.
+    hero = objc_getAssociatedObject(container, &kHeroKey);
+    CGFloat shown = sideways ? alpha : 1;
+    if (SGRAppTurns() && hero.alpha != shown) hero.alpha = shown;
 }
 
 // What the header shows besides its text: the logo, the buttons, More, and the watch on the buttons' row.
@@ -512,25 +551,11 @@ static void applyContent(UIView *header, UIView *container, SGRHeaderInfo *info,
 // (SPNavigationBar's _UIBarBackground, 116pt), where the album's own bar lets the page's field show through
 // (issue #28). The page's item gets the same bar with no background, again whenever Spotify sets its own.
 static void clearNavigationBar(UIView *header) {
-    static char kClearKey;
     UIResponder *responder = header;
     while (responder && !([responder isKindOfClass:UIViewController.class]
                           && [((UIViewController *)responder).parentViewController isKindOfClass:UINavigationController.class]))
         responder = responder.nextResponder;
-    UIViewController *page = (UIViewController *)responder;
-    if (!page) return;
-    UINavigationItem *item = page.navigationItem;
-    UINavigationBarAppearance *clear = objc_getAssociatedObject(page, &kClearKey);
-    if (clear && item.standardAppearance == clear && item.scrollEdgeAppearance == clear) return;
-    if (!clear) {
-        clear = [page.navigationController.navigationBar.standardAppearance copy] ?: [UINavigationBarAppearance new];
-        [clear configureWithTransparentBackground];
-        objc_setAssociatedObject(page, &kClearKey, clear, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    item.standardAppearance = clear;
-    item.scrollEdgeAppearance = clear;
-    item.compactAppearance = clear;
-    item.compactScrollEdgeAppearance = clear;
+    if (responder) SGRClearPageNavigationAppearance((UIViewController *)responder);
 }
 
 %hook _TtC35CreativeWorkPlatform_ImageHeaderKit15ImageHeaderView
@@ -548,6 +573,7 @@ static void clearNavigationBar(UIView *header) {
     %orig;
     UIView *bar = (UIView *)self;
     if (!SGRArtistPageOf(bar)) return;
+    SGRBarTitleReplace(bar);
     for (UIView *sub in bar.subviews) maskGradient(sub);
 }
 
@@ -557,9 +583,32 @@ static void clearNavigationBar(UIView *header) {
 }
 %end
 
+// Spotify makes the header as tall as the page is wide, measured again on every pass, and takes what was scrolled off it: on a
+// phone on its side it never got down to the bar. `tracker` is as far down as the page is scrolled.
+%group SGRArtistSideways
+%hook SGHeaderContainer
+- (void)layoutSubviews {
+    %orig;
+    UIView *container = (UIView *)self;
+    if (!SGRSideways(container) || !objc_getAssociatedObject(container, &kInfoKey)) return;
+    NSLayoutConstraint *room = ivarNamed(container, "containerHeightConstraint"), *header = ivarNamed(container, "headerViewHeightConstraint");
+    UIView *tracker = ivarNamed(container, "tracker");
+    // Only where it differs: a constraint set in a layout pass asks for another one.
+    CGFloat height = SGRSidewaysHeaderHeight(), left = height - CGRectGetMinY(tracker.frame);
+    if (fabs(room.constant - height) > 0.5) room.constant = height;
+    if (fabs(header.constant - left) > 0.5) header.constant = left;
+}
+%end
+%end
+
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
+    if (SGRAppTurns()) {
+        Class container = SGRPrivateSwiftClass(@"CreativeWorkPlatform_TemplateKit", @"HeaderContainer");
+        if (container) %init(SGRArtistSideways, SGHeaderContainer = container);
+        else SGLog(@"redesign artist: no HeaderContainer, so the header does not collapse on a phone on its side");
+    }
     SGRequireClasses(@[
         @"_TtC35CreativeWorkPlatform_ImageHeaderKit15ImageHeaderView",
         @"_TtC28EncoreConsumerMobile_BaseKit19HeaderNavigationBar",

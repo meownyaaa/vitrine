@@ -2,6 +2,7 @@
 #import "SGRKit.h"
 #import "Core/SGCore.h"
 #import "Redesigned/Navbar/Navbar.h"
+#import "Redesigned/Navbar/TabBarColor.h"
 
 static const CGFloat kHeight = 48, kGap = 8, kMargin = 8;
 static char kFieldPane, kClosePane, kFieldDim, kCloseDim;
@@ -12,11 +13,25 @@ static UIViewAnimationOptions sg_keyboardCurve;
 static __weak SGRSearchDock *sg_visibleDock;
 static __weak SGRSearchDock *sg_libraryDock;
 
-static CGFloat keyboardOverlap(UIWindow *window) {
-    CGRect keyboard = [window convertRect:sg_keyboardFrame fromCoordinateSpace:window.screen.coordinateSpace];
+CGFloat SGRSearchKeyboardOverlap(UIWindow *window, CGRect keyboard) {
     if (CGRectIsEmpty(keyboard) || CGRectGetMaxY(keyboard) < CGRectGetMaxY(window.bounds) - 1 ||
-        CGRectGetWidth(keyboard) < CGRectGetWidth(window.bounds) / 2) return 0;
+        CGRectGetWidth(keyboard) < CGRectGetWidth(window.bounds) / 2 ||
+        CGRectGetMinY(keyboard) <= window.safeAreaInsets.top) return 0;
     return MAX(0, CGRectGetMaxY(window.bounds) - window.safeAreaInsets.bottom - CGRectGetMinY(keyboard));
+}
+
+static CGFloat keyboardOverlap(UIWindow *window) {
+    return SGRSearchKeyboardOverlap(window, [window convertRect:sg_keyboardFrame fromCoordinateSpace:window.screen.coordinateSpace]);
+}
+
+CGRect SGRSearchParkedSlot(UIWindow *window, CGRect last) {
+    if (!window) return CGRectNull;
+    CGRect slot = SGRSearchTabBarSlot(window);
+    if (!CGRectIsNull(slot)) return slot;
+    if (!CGRectIsEmpty(last) && CGRectContainsRect(window.bounds, last)) return last;
+    CGRect safe = UIEdgeInsetsInsetRect(window.bounds, window.safeAreaInsets);
+    CGFloat left = CGRectGetMinX(safe) + 20 + kHeight + kGap;
+    return CGRectMake(left, CGRectGetMaxY(safe) - kGap - kHeight, MAX(80, CGRectGetMaxX(safe) - 20 - left), kHeight);
 }
 
 @interface SGRSearchDock ()
@@ -95,6 +110,8 @@ static void reconcileLocalDock(void) {
     UIColor *_nativeClearTint;
     CGAffineTransform _nativeClearTransform;
     UITextFieldViewMode _originLeftMode, _originClearMode;
+    __weak UIView *_nativeGlass;
+    CGFloat _nativeGlassAlpha;
 }
 
 + (instancetype)showField:(UITextField *)field close:(void (^)(void))close {
@@ -133,6 +150,15 @@ static void reconcileLocalDock(void) {
         field.leftView = icon;
         field.leftViewMode = UITextFieldViewModeAlways;
         dock->_addedMagnifier = YES;
+    }
+    // From iOS 26 the Library's field holds a glass pane of Spotify's (LiquidGlass.SearchBarView), which showed as a
+    // second, smaller capsule on the dock's.
+    for (UIView *child in field.subviews) {
+        if (![child isKindOfClass:UIVisualEffectView.class]) continue;
+        dock->_nativeGlass = child;
+        dock->_nativeGlassAlpha = child.alpha;
+        [UIView performWithoutAnimation:^{ child.alpha = 0; }];
+        break;
     }
     NSMutableArray *constraints = [NSMutableArray new];
     for (UIView *ancestor = parent; ancestor; ancestor = ancestor.superview) {
@@ -258,6 +284,7 @@ void SGRLayoutSearchPullHint(UIView *hint, UIImageView *glyph, UILabel *label, C
 
 static void stylePane(UIView *host, const void *paneKey, const void *dimKey) {
     UIView *glass = SGGlassFor(host, paneKey);
+    SGRTintBarGlass(glass);
     glass.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     glass.frame = host.bounds;
     CGFloat radius = CGRectGetHeight(host.bounds) / 2;
@@ -335,10 +362,6 @@ static void stylePane(UIView *host, const void *paneKey, const void *dimKey) {
     [self enableKeyboardParkingForPage:page parkWithoutKeyboard:YES];
 }
 
-- (void)enableSettingsKeyboardParkingForPage:(UIView *)page restoring:(BOOL)restoring {
-    [self enableKeyboardParkingForPage:page parkWithoutKeyboard:restoring];
-}
-
 - (void)enableLibraryKeyboardParkingForPage:(UIView *)page restoring:(BOOL)restoring {
     sg_libraryDock = self;
     [self enableKeyboardParkingForPage:page parkWithoutKeyboard:restoring];
@@ -360,15 +383,7 @@ static void stylePane(UIView *host, const void *paneKey, const void *dimKey) {
 }
 
 - (CGRect)playlistParkedSlot {
-    UIWindow *window = self.window;
-    if (!window) return CGRectNull;
-    CGRect slot = SGRSearchTabBarSlot(window);
-    if (!CGRectIsNull(slot)) return slot;
-    if (!CGRectIsEmpty(self.parkedSlot) && CGRectIntersectsRect(self.parkedSlot, window.bounds)) return self.parkedSlot;
-    CGRect safe = UIEdgeInsetsInsetRect(window.bounds, window.safeAreaInsets);
-    CGFloat left = CGRectGetMinX(safe)+20+kHeight+kGap;
-    return CGRectMake(left, CGRectGetMaxY(safe)-kGap-kHeight,
-                      MAX(80, CGRectGetMaxX(safe)-20-left), kHeight);
+    return SGRSearchParkedSlot(self.window, self.parkedSlot);
 }
 
 - (BOOL)applyParkedSlot:(CGRect)slot {
@@ -512,6 +527,7 @@ static void stylePane(UIView *host, const void *paneKey, const void *dimKey) {
         [_capsule addSubview:fieldSnapshot];
     }
     field.alpha = _originAlpha;
+    _nativeGlass.alpha = _nativeGlassAlpha;
     [self restoreNativeClear];
     [field removeTarget:self action:@selector(searchTextChanged:) forControlEvents:UIControlEventEditingChanged];
     _field = nil;

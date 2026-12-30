@@ -18,12 +18,13 @@ static NSArray<NSString *> *actionNames(void) {
 static void say(NSString *title, NSString *message) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:SGL(@"OK") style:UIAlertActionStyleCancel handler:nil]];
+    SGPresentDark(alert);
     [SGTopController() presentViewController:alert animated:YES completion:nil];
 }
 
 static BOOL headTracking(void) {
     if (SGHeadGesturesAvailable()) return YES;
-    say(SGL(@"No head tracking"), SGL(@"This iPhone cannot read the motion of headphones."));
+    say(SGL(@"No Head Tracking"), SGL(@"This iPhone cannot read the motion of headphones."));
     return NO;
 }
 
@@ -38,7 +39,7 @@ static BOOL anythingLearned(void) {
 
 // Both learned sizes back to the defaults, asked first; `done` runs once they are.
 static void forget(void (^done)(void)) {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:SGL(@"Forget your nod and shake?")
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:SGL(@"Forget Your Nod and Shake?")
         message:SGL(@"Both go back to the default sizes. You can teach them again.") preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:SGL(@"Forget") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         SGSetInt(SGKeyHeadNod, 0);
@@ -47,6 +48,7 @@ static void forget(void (^done)(void)) {
         done();
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:SGL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    SGPresentDark(alert);
     [SGTopController() presentViewController:alert animated:YES completion:nil];
 }
 
@@ -57,17 +59,20 @@ static SGModRow *actionRow(NSString *title, SGHeadGesture gesture) {
 
 UIViewController *SGHeadGesturesSettingsPage(void) {
     SGModRow *toggle = SGOptionRow(@"Head gestures", @"Nod twice or shake your head to control the music", SGKeyHeadGestures);
+    toggle.info = @"A gesture set to Play or pause listens with a song paused too. The chime is a tone in the music and sounds with the iPhone on silent too.";
     toggle.changed = ^(BOOL on) { SGHeadGesturesSettingsChanged(); };
 
     SGModRow *nodAction = SGWithSymbol(actionRow(@"Nod twice", SGHeadGestureDoubleNod), @"arrow.up.and.down");
     SGModRow *shakeAction = SGWithSymbol(actionRow(@"Shake your head", SGHeadGestureShake), @"arrow.left.and.right");
-    SGModRow *chime = SGWithSymbol(SGSwitchRow(@"Chime on activation", nil, SGKeyHeadChime), @"bell");
+    SGModRow *chime = SGWithSymbol(SGSwitchRow(@"Chime on activation", @"Rising when it worked, low when it did not", SGKeyHeadChime), @"bell");
 
     __block __weak SGModPage *page;
+    __block BOOL trying = NO;
     SGModRow *teach = SGStatActionRow(@"Teach your gestures", @"Five of each, one after each tone", ^NSString *{ return learnedValue(); }, ^{
-        if (!headTracking()) return;
+        if (trying || !headTracking()) return;   // teaching would end the try with no answer
         SGPresentHeadGesturesTeaching(page, ^{ [page refreshVisibility]; });
     });
+    SGWithStyle(teach, SGActionStyleEdit);
 
     SGModRow *sensitivity = SGSliderRow(@"Sensitivity", @"Higher counts a smaller move",
         SGHeadSensitivityMin, SGHeadSensitivityMax, SGHeadSensitivityStep,
@@ -77,10 +82,10 @@ UIViewController *SGHeadGesturesSettingsPage(void) {
             SGHeadGesturesSettingsChanged();
         },
         ^NSString *(double value) { return [NSString stringWithFormat:@"%ld%%", lround(value)]; });
+    sensitivity.neutral = @100;
 
     // What the last try picked up, read out on its row until the next; a new page starts blank.
     __block NSString *tried = @"";
-    __block BOOL trying = NO;
     SGModRow *tryRow = SGStatActionRow(@"Try it", @"Listens after the tone and says what it picked up", ^NSString *{ return tried; }, ^{
         if (trying || !headTracking()) return;
         trying = YES;
@@ -99,18 +104,14 @@ UIViewController *SGHeadGesturesSettingsPage(void) {
         });
     });
 
-    SGModRow *forgetRow = SGActionRow(@"Forget what it learned", nil, ^{ forget(^{ [page refreshVisibility]; }); });
-    forgetRow.color = SGRed();
+    SGModRow *forgetRow = SGEraseRow(@"Forget what it learned", nil, ^{ forget(^{ [page refreshVisibility]; }); });
     forgetRow.visible = ^BOOL { return anythingLearned(); };
     for (SGModRow *row in @[nodAction, shakeAction, chime, teach, sensitivity, tryRow, forgetRow]) row.waitsOn = SGKeyHeadGestures;
 
     SGModPage *shown = [[SGModPage alloc] initWithTitle:@"AirPods gestures" intro:nil sections:@[
-        SGSection(nil, @[SGWithSymbol(toggle, @"airpods.pro")]),
+        SGSection(nil, @[SGWithSymbol(toggle, @"airpodspro")]),
         SGNotedSection(@"Gestures", @[nodAction, shakeAction, chime],
-            @"They work while Spotify plays through headphones that track head motion: AirPods Pro, AirPods (3rd "
-            "generation and later), AirPods Max and some Beats. Set to Play or pause, they listen with a song paused too. With the chime on, a "
-            "tone in the music confirms each, a rising pair when it worked and a low one when it did not, with the "
-            "iPhone on silent too. iOS asks once for Motion & Fitness access, which is how Spotify reads the movement."),
+            @"Needs AirPods Pro, AirPods Max, AirPods 3 or later, or some Beats. iOS asks once for Motion & Fitness access."),
         SGNotedSection(@"Fit to you", @[teach, sensitivity, tryRow, forgetRow],
             @"Teaching sets how big a move counts from five of your own. Sensitivity scales that for both. Try it does "
             "nothing to the music, so you can tune it while a song plays."),

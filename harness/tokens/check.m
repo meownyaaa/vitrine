@@ -1,5 +1,5 @@
 // Host check for Redesigned/Kit/SGRTokens.m's SGRFont: the same inputs give the one kept font, each input is part
-// of what tells fonts apart, and the kept font is the one the uncached computation gives.
+// of what tells fonts apart, and the kept font is the one the uncached computation gives. And SGRSquareCoverSide's sides.
 #import <UIKit/UIKit.h>
 #import "Redesigned/Kit/SGRTokens.h"
 
@@ -33,6 +33,20 @@ int main(void) {
         CHECK([regular isEqual:uncached(UIFontTextStyleTitle2, UIFontWeightRegular, UIContentSizeCategoryLarge)]);
         CHECK([capped isEqual:uncached(UIFontTextStyleTitle2, UIFontWeightBold, UIContentSizeCategoryExtraSmall)]);
         printf("title %.1f, body %.1f, capped %.1f\n", title.pointSize, body.pointSize, capped.pointSize);
+
+        // Upright iPhones have the Music app's square, 68pt in from each side.
+        for (NSNumber *phone in @[@320, @375, @390, @393, @402, @420, @430, @440]) {
+            CHECK(SGRSquareCoverSide(phone.doubleValue) == phone.doubleValue - 136 && SGRSquareCoverTop(phone.doubleValue) == 114);
+        }
+        // An iPad's page, upright and on its side, 744pt of it the least there is. The square starts 68pt down with the
+        // title 24pt under it (AlbumHeader.x); 200pt more is the name, two lines and Play, over 130pt of tab and playing bars.
+        for (NSNumber *pad in @[@744, @820, @834, @1024, @1133, @1194, @1376]) {
+            CGFloat side = SGRSquareCoverSide(pad.doubleValue);
+            CHECK(side == 304 && SGRSquareCoverTop(pad.doubleValue) == 68 && 68 + side + 24 + 200 + 130 <= 744);
+        }
+        // A drawn cover across the page keeps the room it had (PlaylistLiked.x): 215pt at 402, 260 at most.
+        CHECK(215 + SGRSpotifyCoverSide(440) - SGRSpotifyCoverSide(402) == 253);
+        CHECK(215 + SGRSpotifyCoverSide(834) - SGRSpotifyCoverSide(402) == 260);
         puts("tokens: ok");
     }
     return 0;

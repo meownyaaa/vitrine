@@ -11,6 +11,22 @@ on:
         description: "Build in Pixie, the download manager (see docs/pixie.md)"
         default: false
         type: boolean
+      clover:
+        description: "Build in Clover, shader effects for the player and lyrics (see docs/clover.md)"
+        default: false
+        type: boolean
+      shader_pack_url:
+        description: "With Clover: direct link to a shader pack of yours (ZIP) to build in (optional)"
+        required: false
+        type: string
+      eevee_icons:
+        description: "Add EeveeSpotify's app icons (see docs/eevee-icons.md)"
+        default: false
+        type: boolean
+      safari_links:
+        description: "Open Spotify links from Safari in the app; uses one more App ID (see docs/safari-links.md)"
+        default: false
+        type: boolean
       upload_method:
         description: "Where to put the result"
         default: artifacts
@@ -25,13 +41,19 @@ env:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
 
-      - uses: levibostian/action-hide-sensitive-inputs@v1
+      - uses: levibostian/action-hide-sensitive-inputs@39cfbde19b3251728d2357dd0648172d1202c1ee # v1
 
-      - uses: maxim-lobanov/setup-xcode@v1
+      - name: A shader pack needs Clover
+        if: inputs.shader_pack_url != '' && !inputs.clover
+        run: |
+          echo "::error::You gave a link to a shader pack, but Build in Clover is not ticked. Tick it, or leave the link out."
+          exit 1
+
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
 
@@ -45,8 +67,12 @@ jobs:
 
       - name: Install tools
         run: |
-          brew install make dpkg ldid
-          python3 -m pip install --break-system-packages git+https://github.com/asdfzxcvbn/pyzule-rw.git
+          brew install make
+          python3 -m pip install --break-system-packages git+https://github.com/asdfzxcvbn/pyzule-rw.git@740d3716dcd98c20c000f12cdb88f1f0b2a533a4
+          # cyan brings an ldid for each kind of Mac. Homebrew's is compiled on an Intel one, OpenSSL with it, for half an hour.
+          ln -s "$(python3 -c 'import cyan; print(cyan.__path__[0])')/tools/Darwin/$(uname -m)/ldid" /usr/local/bin/ldid
+          command -v ldid
+          command -v lzma
 
       # Inputs reach the shell through the environment, never pasted into the script, so a link cannot run code.
       - name: Download IPA
@@ -57,9 +83,29 @@ jobs:
           curl -fsSL "$IPA_URL" -o ipa/spotify.ipa
           case "$(file --mime-type -b ipa/spotify.ipa)" in application/zip|application/x-ios-app) ;; *) echo "::error::Not an IPA"; exit 1 ;; esac
 
+      # scripts/pipeline.sh checks the pack before it builds. 512 MB is the most a pack can be (docs/clover.md).
+      - name: Download shader pack
+        if: inputs.shader_pack_url != ''
+        env:
+          SHADER_PACK_URL: ${{ inputs.shader_pack_url }}
+        run: |
+          curl -fsSL --max-filesize 536870912 "$SHADER_PACK_URL" -o "$RUNNER_TEMP/shaders.zip" \
+            || { echo "::error::The shader pack could not be downloaded, or it is larger than 512 MB"; exit 1; }
+          [ "$(file --mime-type -b "$RUNNER_TEMP/shaders.zip")" = application/zip ] \
+            || { echo "::error::The shader pack link does not lead to a ZIP. It has to be a direct link to the file."; exit 1; }
+
+      # The runner comes with Rust, without its iOS target.
+      - name: Add Rust's iOS target
+        if: inputs.clover
+        run: rustup target add aarch64-apple-ios
+
       - env:
           PIXIE: ${{ inputs.pixie && '1' || '0' }}
-        run: make release PIXIE="$PIXIE"
+          CLOVER: ${{ inputs.clover && '1' || '0' }}
+          SHADERS: ${{ inputs.shader_pack_url != '' && format('{0}/shaders.zip', runner.temp) || '' }}
+          EEVEE_ICONS: ${{ inputs.eevee_icons && '1' || '0' }}
+          SAFARI_LINKS: ${{ inputs.safari_links && '1' || '0' }}
+        run: make release PIXIE="$PIXIE" CLOVER="$CLOVER" SHADERS="$SHADERS" EEVEE_ICONS="$EEVEE_ICONS" SAFARI_LINKS="$SAFARI_LINKS"
 
       - uses: actions/upload-artifact@v5
         if: inputs.upload_method != 'filebin'

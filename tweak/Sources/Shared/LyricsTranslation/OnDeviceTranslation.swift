@@ -134,9 +134,9 @@ public final class SGOnDeviceTranslation: NSObject {
     @objc public static func translate(_ lines: [String], to languageTag: String, from view: UIView, done: @escaping ([String]?, String?) -> Void) {
         guard #available(iOS 26.0, *) else { return finish(done, nil, "Translating on this iPhone needs iOS 26.") }
         let target = Locale.Language(identifier: languageTag)
-        guard let source = sourceLanguage(lines, target: target) else { return finish(done, nil, "The song's language could not be told from its words.") }
-        if same(source, target) { return finish(done, nil, "The song is already in \(name(target)).") }
         Task {
+            guard let source = sourceLanguage(lines, target: target) else { return finish(done, nil, "The song's language could not be told from its words.") }
+            if same(source, target) { return finish(done, nil, "The song is already in \(name(target)).") }
             switch await LanguageAvailability().status(from: source, to: target) {
             case .unsupported:
                 return finish(done, nil, "Apple's Translate does not translate \(name(source)) into \(name(target)).")
@@ -237,7 +237,9 @@ public final class SGOnDeviceTranslation: NSObject {
     private static func translateSplitting(_ lines: [String], into language: String, song: String?, before: [(String, String)],
                                            failure: inout Error?) async throws -> [String?] {
         do {
+            // An empty answer is a line left out, not a translation.
             return try await translateChunk(lines, into: language, song: song, before: before)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         } catch where refused(error) {
             failure = error
             if lines.count == 1 { return [nil] }

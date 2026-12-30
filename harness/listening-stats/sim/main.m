@@ -5,10 +5,16 @@
 //     THEOS=$HOME/theos ./build-sim.sh && xcrun simctl install <udid> build/sim/ListeningStatsHarness.app
 //     xcrun simctl launch <udid> com.vitrine.listeningstatsharness [action...]
 //
-// Actions: erase (the log emptied), seed (a week, a month and a year of plays merged in), record (a track played
+// Actions: erase (the log emptied), seed (a week, a month and a year of plays merged in), history (three years of plays whose
+// tops change, for the chart), young (three days of plays, too few for it), record (a track played
 // 31 s, one played 5 s, one paused after 10 s for 10 s and played 25 s more, then playback stopped: takes 82 s, so put it
-// last), pick (an extended export and a zip of a basic one handed to the picker's delegate as if picked),
-// select=<section>.<row> (a tap on a row of the page on top), pop, bottom, dump (the rows each section shows).
+// last), stuck (a song that only buffers, and one that buffers before and after 7 s of sound: takes 23 s), pick (an extended export and a zip of a basic one handed to the picker's delegate as if picked),
+// select=<section>.<row> (a tap on a row of the page on top), segment=<n>.<index> (a tap on the page's nth segment control),
+// date=<n>.<days> (the nth date picker set to so many days ago), show=<section> (that section scrolled to the top), pop, bottom, dump (the rows each section shows).
+// recent (some days of plays with addresses, for Recently played), long (20,000 of them over three years), off and on (Record plays),
+// open (Recently played pushed, and how long until its rows are drawn), far (to the middle of the list), appear (the page on top comes on screen again),
+// zone (the phone is in Tokyo now), voice (what VoiceOver says of the rows in sight), tell (a play recorded while it is open).
+// big (200,000 plays over ten years, of 9,000 songs) goes before the page is built, as erase, seed, history and young do.
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import "Core/SGCore.h"
@@ -60,6 +66,8 @@ static UIDocumentPickerViewController *SGHarnessPicker;
 @property (nonatomic, strong) UINavigationController *nav;
 @end
 
+static NSArray<NSString *> *goesFirst(void) { return @[@"erase", @"seed", @"history", @"young", @"big", @"recent", @"long", @"off", @"on"]; }
+
 @implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
@@ -70,13 +78,13 @@ static UIDocumentPickerViewController *SGHarnessPicker;
     self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     NSArray<NSString *> *actions = [args subarrayWithRange:NSMakeRange(1, args.count - 1)];
     // erase and seed go before the page is built, so it opens on them.
-    for (NSString *action in actions) if ([@[@"erase", @"seed"] containsObject:action]) [self run:action];
+    for (NSString *action in actions) if ([goesFirst() containsObject:action]) [self run:action];
     self.nav = [[UINavigationController alloc] initWithRootViewController:SGListeningStatsPage()];
     self.window.rootViewController = self.nav;
     [self.window makeKeyAndVisible];
     __block NSUInteger i = 0;
     for (NSString *action in actions) {
-        if ([@[@"erase", @"seed"] containsObject:action]) continue;
+        if ([goesFirst() containsObject:action]) continue;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((1 + 0.7 * i++) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSLog(@"[harness] %@", action);
             [self run:action];
@@ -95,21 +103,43 @@ static UIDocumentPickerViewController *SGHarnessPicker;
 
 - (void)record {
     id<SGPlayerStateObserver> o = SGHarnessObserver;
-    NSUInteger before = SGListeningLog().plays.count;
+    __block NSUInteger before = 0;
+    [SGListeningLog() read:^(NSArray<SGPlay *> *plays) { before = plays.count; }];
     [o playerStateDidChange:state(@"spotify:track:long", @"Played Long", @"Recorder", 200, YES)];
     [self after:31 do:^{ [o playerStateDidChange:state(@"spotify:track:skip", @"Skipped", @"Recorder", 200, YES)]; }];
     [self after:36 do:^{ [o playerStateDidChange:state(@"spotify:track:paused", @"Paused Between", @"Recorder", 200, YES)]; }];
     [self after:46 do:^{ [o playerStateDidChange:state(@"spotify:track:paused", @"Paused Between", @"Recorder", 200, NO)]; }];
     [self after:56 do:^{ [o playerStateDidChange:state(@"spotify:track:paused", @"Paused Between", @"Recorder", 200, YES)]; }];
     [self after:81 do:^{ [o playerStateDidChange:state(nil, nil, nil, 0, NO)]; }];
-    [self after:82 do:^{
-        NSArray<SGPlay *> *plays = SGListeningLog().plays;
+    [self after:82 do:^{ [SGListeningLog() read:^(NSArray<SGPlay *> *plays) {
         NSLog(@"[harness] record: %lu new plays (expected 2: Played Long about 31 s, Paused Between about 35 s; timers run late by up to a few percent)", (unsigned long)(plays.count - before));
         for (SGPlay *p in [plays subarrayWithRange:NSMakeRange(before, plays.count - before)]) {
             NSLog(@"[harness] recorded %@ / %@ / %@ / %@, %lld ms", p.uri, p.title, p.artist, p.album, p.ms);
         }
         [self.table reloadData];
-    }];
+    }]; }];
+}
+
+// A song that buffers, as PlayerState.x tells it: every report, and then the change of song.
+- (void)report:(NSString *)title buffering:(BOOL)buffering changed:(BOOL)changed {
+    SPTPlayerState *s = state([@"spotify:track:" stringByAppendingString:title], title, @"Recorder", 10, YES);
+    [s setValue:@(buffering) forKey:@"isBuffering"];
+    [SGHarnessObserver playerStateDidReport:s];
+    if (changed) [SGHarnessObserver playerStateDidChange:s];
+}
+
+- (void)stuck {
+    __block NSUInteger before = 0;
+    [SGListeningLog() read:^(NSArray<SGPlay *> *plays) { before = plays.count; }];
+    [self report:@"Never Heard" buffering:YES changed:YES];
+    [self after:8 do:^{ [self report:@"Heard Late" buffering:YES changed:YES]; }];
+    [self after:10 do:^{ [self report:@"Heard Late" buffering:NO changed:NO]; }];
+    [self after:17 do:^{ [self report:@"Heard Late" buffering:YES changed:NO]; }];
+    [self after:22 do:^{ [SGHarnessObserver playerStateDidChange:state(nil, nil, nil, 0, NO)]; }];
+    [self after:23 do:^{ [SGListeningLog() read:^(NSArray<SGPlay *> *plays) {
+        NSLog(@"[harness] stuck: %lu new plays (expected 1: Heard Late about 7 s)", (unsigned long)(plays.count - before));
+        for (SGPlay *p in [plays subarrayWithRange:NSMakeRange(before, plays.count - before)]) NSLog(@"[harness] recorded %@, %lld ms", p.title, p.ms);
+    }]; }];
 }
 
 // An extended export and a zip holding a basic one with one play the extended has and one it has not.
@@ -154,19 +184,29 @@ static UIDocumentPickerViewController *SGHarnessPicker;
     [picker.delegate documentPicker:picker didPickDocumentsAtURLs:@[json, zipURL]];
     // The import row while the files are read, before the merge comes back, and the guard against a second pick.
     UITableView *table = self.table;
-    UITableViewCell *row = [table.dataSource tableView:table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:2]];
+    UITableViewCell *row = [table.dataSource tableView:table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:3 inSection:2]];
     SGHarnessPicker = nil;
-    [table.delegate tableView:table didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:2]];
+    [table.delegate tableView:table didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:3 inSection:2]];
     NSLog(@"[harness] importing: the row reads \"%@\", a second tap %@", [(UILabel *)row.accessoryView text],
           SGHarnessPicker ? @"opens the picker again" : @"is ignored");
     [self after:1.5 do:^{
-        UITableViewCell *after = [table.dataSource tableView:table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:2]];
+        UITableViewCell *after = [table.dataSource tableView:table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:3 inSection:2]];
         NSLog(@"[harness] imported: the row reads \"%@\"", [(UILabel *)after.accessoryView text]);
     }];
     [self after:2 do:^{
-        UIAlertController *alert = (UIAlertController *)self.nav.presentedViewController;
-        NSLog(@"[harness] import says \"%@\": %@", alert.title, alert.message);
+        UIView *toast;
+        for (UIView *view in self.nav.view.window.subviews) if ([view isKindOfClass:NSClassFromString(@"SGToast")]) toast = view;
+        NSLog(@"[harness] import says \"%@\"", toast.accessibilityLabel);
     }];
+}
+
+- (void)waitForRows:(CFAbsoluteTime)start pushed:(double)pushed {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UITableView *table = self.table;
+        BOOL there = [table.dataSource tableView:table numberOfRowsInSection:0] > 1 && table.visibleCells.count > 1;
+        if (!there && CFAbsoluteTimeGetCurrent() - start < 5) return [self waitForRows:start pushed:pushed];
+        NSLog(@"[harness] opened: %ld days, %lu cells made, the tap held main %.1f ms, the rows were there after %.0f ms", (long)table.numberOfSections, (unsigned long)table.visibleCells.count, pushed * 1000, (CFAbsoluteTimeGetCurrent() - start) * 1000);
+    });
 }
 
 - (void)run:(NSString *)action {
@@ -184,14 +224,106 @@ static UIDocumentPickerViewController *SGHarnessPicker;
         for (int i = 0; i < 9; i++) [plays addObject:play(now - 20 * day - i * 400, 240000, @"Angel", @"Massive Attack", @"Mezzanine")];
         for (int i = 0; i < 30; i++) [plays addObject:play(now - 200 * day - i * 400, 200000, @"Xtal", @"Aphex Twin", @"Selected Ambient Works 85-92")];
         [plays addObject:play(now - 500 * day, 3600000, @"A Very Long Title That Will Not Fit On One Line Of The Row", @"Someone With A Long Name", @"")];
-        NSLog(@"[harness] seeded %lu", (unsigned long)[SGListeningLog() merge:plays]);
+        [SGListeningLog() merge:@[plays] then:^(NSUInteger added) { NSLog(@"[harness] seeded %lu", (unsigned long)added); }];
+    } else if ([verb isEqualToString:@"history"] || [verb isEqualToString:@"young"]) {
+        // Each song is played most around a time of its own, so the places change over every period.
+        NSArray<NSArray<NSString *> *> *songs = @[@[@"Midnight City", @"M83", @"Hurry Up, We're Dreaming"], @[@"Windowlicker", @"Aphex Twin", @"Windowlicker"],
+            @[@"Teardrop", @"Massive Attack", @"Mezzanine"], @[@"Angel", @"Massive Attack", @"Mezzanine"], @[@"Xtal", @"Aphex Twin", @"Selected Ambient Works 85-92"],
+            @[@"A Very Long Title That Will Not Fit On One Line Of The Row", @"Someone With A Long Name", @"An Album"], @[@"Roygbiv", @"Boards of Canada", @"Music Has the Right to Children"],
+            @[@"Avril 14th", @"Aphex Twin", @"Drukqs"], @[@"Glory Box", @"Portishead", @"Dummy"], @[@"Roads", @"Portishead", @"Dummy"], @[@"Open Eye Signal", @"Jon Hopkins", @"Immunity"],
+            @[@"Idioteque", @"Radiohead", @"Kid A"], @[@"Archangel", @"Burial", @"Untrue"], @[@"Halcyon", @"Orbital", @"Orbital 2"]];
+        int64_t now = time(NULL), days = [verb isEqualToString:@"young"] ? 3 : 1100;
+        NSMutableArray *plays = [NSMutableArray array];
+        srand(3);
+        for (int64_t day = 0; day < days; day++) for (int i = 0; i < 24; i++) {
+            NSUInteger song = (NSUInteger)rand() % songs.count;
+            double swing = sin(day / (4.0 + song * song) + song * 2) + 0.4 * sin(day / 90.0 + song);
+            if (rand() / (double)RAND_MAX * 2.4 - 1.2 > swing) continue;
+            [plays addObject:play(now - day * 86400 - i * 3000, 180000 + rand() % 90000, songs[song][0], songs[song][1], songs[song][2])];
+        }
+        [SGListeningLog() merge:@[plays] then:^(NSUInteger added) { NSLog(@"[harness] seeded %lu", (unsigned long)added); }];
+    } else if ([verb isEqualToString:@"big"]) {
+        int64_t now = time(NULL);
+        NSMutableArray *plays = [NSMutableArray arrayWithCapacity:200000];
+        srand(7);
+        for (int64_t i = 0; i < 200000; i++) {
+            int song = (rand() % 95) * (rand() % 95);   // the low numbers come up most
+            [plays addObject:play(now - i * 1577 - rand() % 900, 60000 + rand() % 240000, [NSString stringWithFormat:@"Song %d", song],
+                                  [NSString stringWithFormat:@"Artist %d", song % 1200], [NSString stringWithFormat:@"Album %d", song % 3100])];
+        }
+        [SGListeningLog() merge:@[plays] then:^(NSUInteger added) { NSLog(@"[harness] seeded %lu", (unsigned long)added); }];
+    } else if ([verb isEqualToString:@"recent"] || [verb isEqualToString:@"long"]) {
+        NSArray<NSArray<NSString *> *> *songs = @[@[@"Paper Lanterns", @"The Harbor Lights"], @[@"Slow Tide", @"Mira Vale"], @[@"Eleven Windows", @"North Pier"],
+            @[@"Copper Rain", @"Ana Lindqvist"], @[@"A Very Long Title That Will Not Fit On One Line Of The Row", @"Someone With A Long Name, Another Name and a Third One"],
+            @[@"Second Summer", @"Glass Orchard"], @[@"Night Bus", @"Tomas Reyes"], @[@"Halfway Home", @"The Harbor Lights"], @[@"Static Garden", @"Low Meadow"]];
+        BOOL many = [verb isEqualToString:@"long"];
+        int64_t now = time(NULL), count = many ? 20000 : 60;
+        NSMutableArray *plays = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+        for (int64_t i = 0; i < count; i++) {
+            NSUInteger song = (NSUInteger)(i * 7 + i / 9) % songs.count;
+            SGPlay *p = play(now - 600 - i * (many ? 4700 : 9000), 200000, songs[song][0], songs[song][1], @"");
+            if (many) p.title = [NSString stringWithFormat:@"%@ %lld", p.title, i % 3000];
+            // Night Bus has no address, as in the basic export, and Static Garden no cover.
+            if (song != 6) p.uri = [NSString stringWithFormat:@"spotify:track:%@%lu", many ? @(i % 3000) : @"", (unsigned long)song];
+            if (song == 8) p.uri = @"spotify:track:bare";
+            [plays addObject:p];
+        }
+        [SGListeningLog() merge:@[plays] then:^(NSUInteger added) { NSLog(@"[harness] seeded %lu", (unsigned long)added); }];
+        [SGListeningLog() forget];   // the page reads the file, as after a launch
+    } else if ([verb isEqualToString:@"off"] || [verb isEqualToString:@"on"]) {
+        SGSetEnabled(SGKeyListeningStats, [verb isEqualToString:@"on"]);
+    } else if ([verb isEqualToString:@"open"]) {
+        [SGListeningLog() forget];
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        [table.delegate tableView:table didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:1]];
+        double pushed = CFAbsoluteTimeGetCurrent() - start;
+        [self waitForRows:start pushed:pushed];
+    } else if ([verb isEqualToString:@"far"]) {
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        [table setContentOffset:CGPointMake(0, table.contentSize.height / 2) animated:NO];
+        [table layoutIfNeeded];
+        NSLog(@"[harness] jumped to %.0f of %.0f pt in %.1f ms, %lu cells", table.contentOffset.y, table.contentSize.height, (CFAbsoluteTimeGetCurrent() - start) * 1000, (unsigned long)table.visibleCells.count);
+    } else if ([verb isEqualToString:@"appear"]) {
+        UIViewController *top = self.nav.topViewController;
+        [top beginAppearanceTransition:NO animated:NO];
+        [top endAppearanceTransition];
+        [top beginAppearanceTransition:YES animated:NO];
+        [top endAppearanceTransition];
+    } else if ([verb isEqualToString:@"zone"]) {
+        setenv("TZ", "Asia/Tokyo", 1);
+        tzset();
+        [NSTimeZone resetSystemTimeZone];
+    } else if ([verb isEqualToString:@"voice"]) {
+        for (UITableViewCell *cell in table.visibleCells) NSLog(@"[harness] VoiceOver: %@%s", cell.accessibilityLabel, cell.accessibilityTraits & UIAccessibilityTraitButton ? ", button" : "");
+    } else if ([verb isEqualToString:@"tell"]) {
+        [SGListeningLog() record:play(time(NULL), 60000, @"Just Heard", @"North Pier", @"")];
     } else if ([verb isEqualToString:@"record"]) {
         [self record];
+    } else if ([verb isEqualToString:@"stuck"]) {
+        [self stuck];
     } else if ([verb isEqualToString:@"pick"]) {
         [self pick];
     } else if ([verb isEqualToString:@"select"]) {
         NSArray<NSString *> *at = [value componentsSeparatedByString:@"."];
         [table.delegate tableView:table didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:at[1].integerValue inSection:at[0].integerValue]];
+    } else if ([verb isEqualToString:@"segment"]) {
+        NSArray<NSString *> *at = [value componentsSeparatedByString:@"."];
+        NSMutableArray<UISegmentedControl *> *controls = [NSMutableArray array];
+        findViews(table, UISegmentedControl.class, controls);
+        [controls sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) { return [@([a convertPoint:CGPointZero toView:table].y) compare:@([b convertPoint:CGPointZero toView:table].y)]; }];
+        if ((NSUInteger)at[0].integerValue >= controls.count) return NSLog(@"[harness] no segment control %@ in sight", at[0]);
+        UISegmentedControl *control = controls[(NSUInteger)at[0].integerValue];
+        control.selectedSegmentIndex = at[1].integerValue;
+        [control sendActionsForControlEvents:UIControlEventValueChanged];
+    } else if ([verb isEqualToString:@"date"]) {
+        NSArray<NSString *> *at = [value componentsSeparatedByString:@"."];
+        NSMutableArray<UIDatePicker *> *pickers = [NSMutableArray array];
+        findViews(table, UIDatePicker.class, pickers);
+        UIDatePicker *picker = pickers[(NSUInteger)at[0].integerValue];
+        picker.date = [NSDate dateWithTimeIntervalSinceNow:-86400.0 * at[1].integerValue];
+        [picker sendActionsForControlEvents:UIControlEventValueChanged];
+    } else if ([verb isEqualToString:@"show"]) {
+        [table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:value.integerValue] atScrollPosition:UITableViewScrollPositionTop animated:NO];
     } else if ([verb isEqualToString:@"pop"]) {
         [self.nav popViewControllerAnimated:YES];
     } else if ([verb isEqualToString:@"bottom"]) {

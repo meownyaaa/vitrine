@@ -25,10 +25,10 @@ static const CGFloat kOverscroll = 600;
 
 // Each table is indexed by the choice of the same name in HomeGradientChoices.m and is as long as
 // that list of names.
+// The colors are there too (SGHomeTint).
 //
 // Sampled off the design: #0B4110 at the top of the screen, level behind the header, gone by 390pt,
-// which is Medium at Medium. The other seven colors are that one taken around the wheel.
-static const uint32_t kTints[] = {0x0B4110, 0x0B4138, 0x0B2B41, 0x160B41, 0x330B41, 0x410B2E, 0x410B10, 0x412A0B};
+// which is Medium at Medium.
 static const CGFloat kStrengths[] = {0.62, 1.0, 1.45};
 // 0 stands for the whole screen, which is only known once the page has been laid out.
 static const CGFloat kHeights[] = {260, 390, 560, 0};
@@ -128,7 +128,7 @@ static void layoutGradient(UIScrollView *list) {
 
     CGFloat height = kHeights[clamp(SGHomeChoiceValue(SGHomeChoiceHeight), SGCount(kHeights))];
     CGFloat span = height > 0 ? height : list.bounds.size.height;
-    uint32_t color = strengthened(kTints[clamp(SGHomeChoiceValue(SGHomeChoiceTint), SGCount(kTints))],
+    uint32_t color = strengthened(SGHomeTint(SGHomeChoiceValue(SGHomeChoiceTint)),
                                   kStrengths[clamp(SGHomeChoiceValue(SGHomeChoiceStrength), SGCount(kStrengths))]);
 
     CGRect frame = CGRectMake(0, -kOverscroll - list.adjustedContentInset.top,
@@ -145,12 +145,26 @@ static UIScrollView *pageList(UIView *view) {
     return nil;
 }
 
+static void pageLaidOut(UIViewController *page) {
+    UIScrollView *list = pageList(page.viewIfLoaded);
+    if (list) layoutGradient(list);
+}
+
 %hook _TtC16Home_EvoPageImpl33EvoLoadableResourceViewController
 - (void)viewDidLayoutSubviews {
     %orig;
-    UIScrollView *list = pageList(((UIViewController *)self).viewIfLoaded);
-    if (list) layoutGradient(list);
+    pageLaidOut((UIViewController *)self);
 }
+%end
+
+// 9.2.10 has a second class for Home's page, with the same methods.
+%group HomeIA
+%hook _TtC16Home_EvoPageImpl39HomeIAEvoLoadableResourceViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    pageLaidOut((UIViewController *)self);
+}
+%end
 %end
 
 // The list lays out on every scroll too, which is when the bars change its inset. Album, artist
@@ -178,6 +192,7 @@ static UIScrollView *pageList(UIView *view) {
 %ctor {
     if (!SGNativeUI() || !SGFlag(SGKeyHomeGradient, NO)) return;
     %init;
+    if (objc_getClass("_TtC16Home_EvoPageImpl39HomeIAEvoLoadableResourceViewController")) %init(HomeIA);
     SGRequireClasses(@[
         @"_TtC16Home_EvoPageImpl33EvoLoadableResourceViewController",
         @"_TtC16Home_CarouselKit29TouchCancellingCollectionView",

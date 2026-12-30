@@ -2,7 +2,7 @@
 // TRACK_V4 replies built by hand (a good one, one for another URI, one whose entity is not 200, one cut short,
 // one from a provider that failed, one with no ISRC), Apple's catalog songs matched and each rejection,
 // and the play counts of several tracks (Shared/SpotifyMetadata).
-//     ./build.sh && build/track
+//     ./build.sh
 #import "Shared/Haptics/SGHapticTrack.h"
 #import "Shared/SpotifyMetadata/SGExtendedMetadata.h"
 #import "Shared/SpotifyMetadata/SGPlayCounts.h"
@@ -108,6 +108,17 @@ int main(void) {
         check([counts isEqual:(@{@"a": @3294567486, @"c": @7})], @"counts by track, none for 0 or of another kind");
         check(SGPlayCountsIn([NSData data]).count == 0 && SGPlayCountsIn([@"junk" dataUsingEncoding:NSUTF8StringEncoding]).count == 0, @"no counts in nothing or in junk");
 
+        NSData *(^replied)(uint64_t, NSData *) = ^NSData *(uint64_t provider, NSData *own) {
+            NSData *entry = message(@[SGPBBytes(1, own), SGPBString(2, @"spotify:track:a")]);
+            return message(@[SGPBBytes(2, message(@[SGPBBytes(1, message(@[SGPBVarint(1, provider)])), SGPBVarint(2, SGMetadataCanvas), SGPBBytes(3, entry)]))]);
+        };
+        NSData *(^header)(uint64_t) = ^NSData *(uint64_t status) { return message(@[SGPBVarint(1, status)]); };
+        check(SGMetadataStatus(replied(200, header(404))) == 404 && SGMetadataStatus(replied(200, header(451))) == 451 && SGMetadataStatus(replied(200, header(200))) == 200,
+              @"a song's own status");
+        check(SGMetadataStatus(replied(503, header(200))) == 503, @"a provider that failed has the say");
+        check(SGMetadataStatus(replied(200, [NSData data])) == 0 && SGMetadataStatus([NSData data]) == 0 && SGMetadataStatus(nil) == 0
+              && SGMetadataStatus([@"junk" dataUsingEncoding:NSUTF8StringEncoding]) == 0, @"no status, nothing or junk");
+
         NSData *(^picture)(uint8_t, uint64_t) = ^NSData *(uint8_t digit, uint64_t width) {
             NSMutableData *file = [NSMutableData dataWithLength:20];
             memset(file.mutableBytes, digit, 20);
@@ -120,6 +131,14 @@ int main(void) {
         NSData *pictures = message(@[SGPBString(2, @"Show"), SGPBBytes(69, message(@[SGPBBytes(1, picture(0x11, 300)), SGPBBytes(1, picture(0xab, 640)), SGPBBytes(1, picture(0x22, 64))]))]);
         check([SGShowCoverIn(show(11, pictures)) isEqualToString:[@"" stringByPaddingToLength:40 withString:@"ab" startingAtIndex:0]], @"a show's widest cover");
         check(!SGShowCoverIn(show(10, pictures)) && !SGShowCoverIn(show(11, message(@[SGPBString(2, @"Show")]))) && !SGShowCoverIn([NSData data]), @"no cover of another kind, in a show without one or in nothing");
+
+        NSArray<SGPBField *> *(^episode)(NSArray *) = ^(NSArray *images) { return @[SGPBString(2, @"Episode"), SGPBBytes(68, message(images))]; };
+        check([SGEpisodeCoverIn(episode(@[SGPBBytes(1, picture(0x22, 64)), SGPBBytes(1, picture(0xab, 640)), SGPBBytes(1, picture(0x11, 300))])) hasPrefix:@"1111"], @"an episode's cover is the smallest that fills a row");
+        check([SGEpisodeCoverIn(episode(@[SGPBBytes(1, picture(0x22, 64)), SGPBBytes(1, picture(0x11, 100))])) hasPrefix:@"1111"] && !SGEpisodeCoverIn(@[SGPBString(2, @"Episode")]), @"the widest where all are smaller, none without one");
+
+        NSArray<SGPBField *> *track = @[SGPBString(2, @"Song"), SGPBBytes(3, message(@[SGPBString(2, @"Album"), SGPBBytes(17, message(@[SGPBBytes(1, picture(0x11, 300)), SGPBBytes(1, picture(0xab, 640))]))]))];
+        check([SGTrackCoverIn(track) isEqualToString:[@"" stringByPaddingToLength:40 withString:@"11" startingAtIndex:0]], @"a song's cover is the first of its album's");
+        check(!SGTrackCoverIn(@[SGPBString(2, @"Song")]) && !SGTrackCoverIn(@[SGPBBytes(3, message(@[SGPBBytes(17, message(@[SGPBBytes(1, message(@[SGPBBytes(1, [NSData dataWithBytes:"ab" length:2])]))]))]))]), @"none without an album, or with an id of another length");
 
         printf("%s: %d failed\n", failures ? "FAILED" : "all passed", failures);
     }

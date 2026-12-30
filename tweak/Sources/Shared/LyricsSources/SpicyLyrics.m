@@ -155,7 +155,8 @@ static SGKaraokeLine *spokenLine(NSDictionary *part, NSString *spelt, SGKaraokeL
 }
 
 // The translation of the line and its backing, unless it reads the same as them. The API does not say
-// what language a TranslatedText is in, so it is taken only while the Lyrics page asks for any. With a
+// what language a TranslatedText is in, so it is taken only while the Lyrics page asks for any, and dropped
+// again when the song's read as a language the iPhone is not set to. With a
 // language chosen, the line is left without one for Musixmatch or Gemini to fill in that language, as an
 // Apple Music translation in another language is left out (SGTTML.m).
 static NSString *translationOf(NSString *translation, SGKaraokeLine *line) {
@@ -296,6 +297,7 @@ SGLyricsResult *SGSpicyLyricsResult(id root) {
     result.provider = creditFor(body, &links);
     result.creditLinks = links;
     result.creditRequired = YES;
+    SGKaraokeDropForeignTranslations(lines);
     result.karaokeLines = lines;
     result.wordTimed = SGKaraokeLinesTiming(lines) == SGKaraokeTimingWords;
     result.synced = SGKaraokeLinesTiming(lines) != SGKaraokeTimingNone;
@@ -386,10 +388,15 @@ NSString *SGSpicyLyricsStatus(void) {
     return sg_refused ? refusalReason(sg_refused) : nil;
 }
 
+BOOL SGSpicyLyricsRefused(void) { return sg_refused != nil; }
+
 static NSString *errorCodeIn(id root) {
     NSDictionary *body = [root isKindOfClass:NSDictionary.class] ? root[@"Body"] : nil;
     return stringIn(body, @"error") ?: stringIn(root, @"error");
 }
+
+// Kept for a reply that was not Spicy Lyrics' word on the song, a 400 or a page: not asked again, and not "no lyrics".
+static id const kUnclear = @"unclear";
 
 static void keepAnswer(NSString *trackID, id answer) {
     if (!sg_answers) {
@@ -399,7 +406,8 @@ static void keepAnswer(NSString *trackID, id answer) {
 }
 
 void SGSpicyLyricsForget(NSString *trackID) {
-    [sg_answers removeObjectForKey:trackID];
+    if (trackID) [sg_answers removeObjectForKey:trackID];
+    else [sg_answers removeAllObjects];
 }
 
 // The ask with the key passed in, which harness/spicy-lyrics/ drives without a Keychain.
@@ -412,22 +420,24 @@ void SGSpicyLyricsAskWith(NSString *key, SGLyricsQuery *query, void (^done)(SGLy
     }
     id kept = [sg_answers objectForKey:trackID];
     if (kept) {
-        done(kept == NSNull.null ? nil : kept);
+        if (kept == kUnclear) SGLyricsNoteRefusal(SGSpicyLyricsKey);
+        done([kept isKindOfClass:SGLyricsResult.class] ? kept : nil);
         return;
     }
     NSTimeInterval now = uptime();
     if (sg_refused && now < sg_refusedUntil) {
-        done(nil);
-        return;
-    }
-    if (now < sg_waitUntil) {
-        // Lost rather than "no lyrics", so the walk is not kept and asks again once the wait is over.
-        SGLog(@"spicy lyrics: %@ skipped, rate limited for %.0fs more", trackID, sg_waitUntil - now);
-        SGLyricsNoteReply(nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil]);
+        SGLyricsNoteRefusal(SGSpicyLyricsKey);
         done(nil);
         return;
     }
     NSURL *url = [NSURL URLWithString:[kAPI stringByAppendingString:trackID]];
+    if (now < sg_waitUntil) {
+        // Lost rather than "no lyrics", so the walk is not kept and asks again once the wait is over.
+        SGLog(@"spicy lyrics: %@ skipped, rate limited for %.0fs more", trackID, sg_waitUntil - now);
+        SGLyricsNoteReply(nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:@{NSURLErrorFailingURLErrorKey: url}]);
+        done(nil);
+        return;
+    }
     NSDictionary *headers = @{@"Authorization": [@"Bearer " stringByAppendingString:key], @"Accept": @"application/json", @"User-Agent": kAgent};
     SGLyricsGetJSONReply(url, headers, ^(id root, NSHTTPURLResponse *reply) {
         NSInteger status = reply.statusCode;
@@ -445,7 +455,7 @@ void SGSpicyLyricsAskWith(NSString *key, SGLyricsQuery *query, void (^done)(SGLy
         }
         if (status == 200 || status == 404) sg_refused = nil;
         SGLyricsResult *result = status == 200 ? SGSpicyLyricsResult(root) : nil;
-        if (status == 200 || status == 404 || status == 400) keepAnswer(trackID, result ?: NSNull.null);
+        if (status == 200 || status == 404 || status == 400) keepAnswer(trackID, result ?: (status == 404 || (status == 200 && root) ? (id)NSNull.null : kUnclear));
         SGLog(@"spicy lyrics: %@ %@", trackID, result
               ? [NSString stringWithFormat:@"has %lu %@ lines, credited to %@", (unsigned long)result.karaokeLines.count,
                  result.wordTimed ? @"word timed" : result.synced ? @"line timed" : @"untimed", result.provider]
@@ -492,11 +502,11 @@ void SGSpicyLyricsForgetKey(void) {
 }
 
 static void askForKey(NSString *problem) {
-    NSString *how = @"Sign up at Spicy Lyrics for Developers, create an application, turn on client access with "
-                    @"No origin header allowed, and paste its publishable key (sl_pk_). The key stays on this iPhone.";
+    NSString *how = SGL(@"Sign up at Spicy Lyrics for Developers, create an application, turn on client access with "
+                    @"No origin header allowed, and paste its publishable key (sl_pk_). The key stays on this iPhone.");
     NSString *refused = SGSpicyLyricsKeySet() ? SGSpicyLyricsStatus() : nil;
-    NSString *lead = problem ?: refused ? [refused stringByAppendingString:@"."] : nil;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Spicy Lyrics key"
+    NSString *lead = problem ? SGL(problem) : refused ? [SGL(refused) stringByAppendingString:@"."] : nil;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:SGL(@"Spicy Lyrics Key")
         message:lead ? [NSString stringWithFormat:@"%@\n\n%@", lead, how] : how
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
@@ -506,7 +516,7 @@ static void askForKey(NSString *problem) {
         field.autocapitalizationType = UITextAutocapitalizationTypeNone;
         field.spellCheckingType = UITextSpellCheckingTypeNo;
     }];
-    UIAlertAction *save = [UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    UIAlertAction *save = [UIAlertAction actionWithTitle:SGL(@"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         NSString *key = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (!key.length) return;
         NSString *wrong = SGSpicyLyricsKeyProblem(key);
@@ -515,20 +525,21 @@ static void askForKey(NSString *problem) {
         else setKey(key);
     }];
     [alert addAction:save];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Open Dashboard" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [alert addAction:[UIAlertAction actionWithTitle:SGL(@"Open Dashboard") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [UIApplication.sharedApplication openURL:[NSURL URLWithString:kDashboard] options:@{} completionHandler:nil];
     }]];
     if (SGSpicyLyricsKeySet()) {
-        [alert addAction:[UIAlertAction actionWithTitle:@"Remove" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [alert addAction:[UIAlertAction actionWithTitle:SGL(@"Remove") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
             setKey(nil);
         }]];
     }
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:SGL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     alert.preferredAction = save;
+    SGPresentDark(alert);
     [SGTopController() presentViewController:alert animated:YES completion:nil];
 }
 
 SGModRow *SGSpicyLyricsKeyRow(void) {
-    return SGStatActionRow(@"Spicy Lyrics key", @"Community word syncs, with your own key",
-                           ^NSString *{ return !SGSpicyLyricsKeySet() ? @"Off" : sg_refused ? @"Rejected" : @"Set"; }, ^{ askForKey(nil); });
+    return SGWithStyle(SGStatActionRow(@"Spicy Lyrics key", @"Community word syncs, with your own key",
+                           ^NSString *{ return !SGSpicyLyricsKeySet() ? @"Add key" : sg_refused ? @"Rejected" : @"Key saved"; }, ^{ askForKey(nil); }), SGActionStyleEdit);
 }

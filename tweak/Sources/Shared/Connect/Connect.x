@@ -4,13 +4,18 @@
 // port in place of the service's own, and forgotten when Bonjour says it went.
 #import <arpa/inet.h>
 #import <netinet/in.h>
+#import <UIKit/UIKit.h>
 #import "Core/SGLog.h"
 #import "Core/SGRebind.h"
 #import "Connect.h"
 
 // A resolve that fails or finds nothing to send to is tried again kFirstRetry later, doubling up to
-// kLastRetry; a browse that fails starts again after kBrowseRetry.
-static const NSTimeInterval kResolveTimeout = 5, kFirstRetry = 2, kLastRetry = 30, kBrowseRetry = 3;
+// kLastRetry, and waits while Spotify is in the background. After kResolveTries, some three minutes, it waits until
+// Spotify next comes to the front or Bonjour finds the receiver anew. A browse that fails is tried
+// again after kFirstBrowseRetry, doubling up to kLastBrowseRetry, and then not until Spotify next comes to the front:
+// with Local Network denied it fails each time.
+static const NSTimeInterval kResolveTimeout = 5, kFirstRetry = 2, kLastRetry = 30, kFirstBrowseRetry = 3, kLastBrowseRetry = 48;
+static const NSUInteger kResolveTries = 8;
 
 // The address with the mDNS port, or nil for one no query can go to: unspecified, loopback, multicast.
 static NSData *queryAddress(NSData *data) {
@@ -36,20 +41,40 @@ static NSData *queryAddress(NSData *data) {
 
 @interface SGConnectBrowser : NSObject <NSNetServiceBrowserDelegate, NSNetServiceDelegate>
 - (void)start;
+- (void)cameToFront;
 @end
 
 @implementation SGConnectBrowser {
     NSNetServiceBrowser *_browser;
+    BOOL _failed;
+    NSTimeInterval _browseRetry;
     NSMutableDictionary<NSString *, NSNetService *> *_services;
-    NSMutableDictionary<NSString *, NSNumber *> *_retries;
+    NSMutableDictionary<NSString *, NSNumber *> *_retries; // how many a receiver has had in a row
+    NSMutableSet<NSString *> *_waiting; // the receivers to try when Spotify comes to the front
 }
 
 - (void)start {
+    _failed = NO;
     _services = [NSMutableDictionary dictionary];
     _retries = [NSMutableDictionary dictionary];
+    _waiting = [NSMutableSet set];
     _browser = [NSNetServiceBrowser new];
     _browser.delegate = self;
     [_browser searchForServicesOfType:@"_spotify-connect._tcp." inDomain:@"local."];
+}
+
+- (void)cameToFront {
+    _browseRetry = 0;
+    if (_failed) {
+        [self start];
+        return;
+    }
+    NSSet<NSString *> *waiting = _waiting;
+    _waiting = [NSMutableSet set];
+    for (NSString *name in waiting) {
+        [_retries removeObjectForKey:name];
+        [self resolveAgain:_services[name]];
+    }
 }
 
 - (void)forget:(NSString *)name {
@@ -58,6 +83,7 @@ static NSData *queryAddress(NSData *data) {
     [service stop];
     [_services removeObjectForKey:name];
     [_retries removeObjectForKey:name];
+    [_waiting removeObject:name];
     SGConnectSetReceiver(name, nil);
 }
 
@@ -74,13 +100,18 @@ static NSData *queryAddress(NSData *data) {
 }
 
 - (void)netServiceBrowser:(NSNetServiceBrowser *)browser didNotSearch:(NSDictionary<NSString *, NSNumber *> *)error {
-    SGLog(@"connect: Bonjour browse failed (%@), again in %.0f s", error[NSNetServicesErrorCode], kBrowseRetry);
+    _browseRetry = _browseRetry ? _browseRetry * 2 : kFirstBrowseRetry;
+    SGLog(@"connect: Bonjour browse failed (%@), again %@", error[NSNetServicesErrorCode], _browseRetry > kLastBrowseRetry
+          ? @"when Spotify next comes to the front" : [NSString stringWithFormat:@"in %.0f s", _browseRetry]);
     _browser.delegate = nil;
     [_browser stop];
+    _failed = YES;
     for (NSString *name in _services.allKeys) [self forget:name];
+    if (_browseRetry > kLastBrowseRetry) return;
     __weak SGConnectBrowser *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kBrowseRetry * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf start];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_browseRetry * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SGConnectBrowser *browser = weakSelf;
+        if (browser && browser->_failed && UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) [browser start];
     });
 }
 
@@ -88,12 +119,10 @@ static NSData *queryAddress(NSData *data) {
 - (void)netServiceDidResolveAddress:(NSNetService *)service {
     if (_services[service.name] != service) return;
     NSMutableArray<NSData *> *addresses = [NSMutableArray array];
-    NSMutableArray<NSString *> *texts = [NSMutableArray array];
     for (NSData *data in service.addresses) {
         NSData *address = queryAddress(data);
         if (!address || [addresses containsObject:address]) continue;
         [addresses addObject:address];
-        [texts addObject:SGConnectAddressText(address.bytes)];
     }
     if (!addresses.count) {
         [self retry:service];
@@ -101,7 +130,7 @@ static NSData *queryAddress(NSData *data) {
     }
     [_retries removeObjectForKey:service.name];
     SGConnectSetReceiver(service.name, addresses);
-    SGLog(@"connect: %@ at %@", service.name, [texts componentsJoinedByString:@", "]);
+    SGLog(@"connect: a receiver resolved, %lu addresses, %lu receivers known", (unsigned long)addresses.count, (unsigned long)_services.count);
 }
 
 - (void)netService:(NSNetService *)service didNotResolve:(NSDictionary<NSString *, NSNumber *> *)error {
@@ -110,16 +139,26 @@ static NSData *queryAddress(NSData *data) {
 
 - (void)retry:(NSNetService *)service {
     NSString *name = service.name;
-    NSNumber *last = _retries[name];
-    NSTimeInterval delay = last ? MIN(last.doubleValue * 2, kLastRetry) : kFirstRetry;
-    _retries[name] = @(delay);
+    NSUInteger had = _retries[name].unsignedIntegerValue;
+    if (had >= kResolveTries) {
+        SGLog(@"connect: a receiver did not answer %lu times, again when Spotify next comes to the front", (unsigned long)had + 1);
+        [_waiting addObject:name];
+        return;
+    }
+    _retries[name] = @(had + 1);
+    NSTimeInterval delay = MIN(kFirstRetry * (1 << had), kLastRetry);
     __weak SGConnectBrowser *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         SGConnectBrowser *browser = weakSelf;
         if (!browser || browser->_services[name] != service) return;
-        [service stop];
-        [service resolveWithTimeout:kResolveTimeout];
+        if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) [browser->_waiting addObject:name];
+        else [browser resolveAgain:service];
     });
+}
+
+- (void)resolveAgain:(NSNetService *)service {
+    [service stop];
+    [service resolveWithTimeout:kResolveTimeout];
 }
 
 @end
@@ -142,5 +181,15 @@ static SGConnectBrowser *sg_browser;
     dispatch_async(dispatch_get_main_queue(), ^{
         sg_browser = [SGConnectBrowser new];
         [sg_browser start];
+        SGConnectSetBehind(UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            SGConnectSetBehind(YES);
+        }];
+        // Active, not only in front: the answer to iOS's Local Network question comes without leaving the app.
+        [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            SGConnectSetBehind(NO);
+            [sg_browser cameToFront];
+        }];
     });
 }

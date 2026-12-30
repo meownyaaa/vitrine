@@ -6,6 +6,8 @@
 #import <UIKit/UIKit.h>
 #import "Shared/LocalFiles/LocalFiles.h"
 
+NSString *SGL(NSString *english) { return english; }
+
 static NSString *const kURI = @"spotify:local:Daft+Punk:Discovery:One+More+Time:320";
 static int sg_failures;
 
@@ -29,6 +31,8 @@ id SGPlayerState(void) {
     state.track.URI = [NSURL URLWithString:kURI];
     return state;
 }
+void SGPresentDark(UIViewController *controller) {}
+void SGShowNotice(UIViewController *owner, NSString *title, NSString *message) {}
 NSString *SGURIString(id uri) {
     return [uri isKindOfClass:NSURL.class] ? [(NSURL *)uri absoluteString] : uri;
 }
@@ -122,7 +126,7 @@ static UIImage *redSquare(void) {
         CHECK(@"the fields show the file's names", [fields[0].text isEqualToString:@"One More Time"] && [fields[1].text isEqualToString:@"Daft Punk"]);
         CHECK(@"Save is off with nothing changed", !editor.navigationItem.rightBarButtonItem.enabled && !editor.modalInPresentation);
         shot(large ? @"editor-large" : @"editor");
-        if (large) after(2, ^{ exit(sg_failures ? 1 : 0); });
+        if (large) after(2, ^{ NSLog(@"[harness] %@: %d failed", sg_failures ? @"FAIL" : @"PASS", sg_failures); exit(sg_failures ? 1 : 0); });
     });
     if (large) return;
     after(6, ^{
@@ -131,7 +135,8 @@ static UIImage *redSquare(void) {
         fields[0].text = @"One More Time (Edit)";
         [fields[0] sendActionsForControlEvents:UIControlEventEditingChanged];
         CHECK(@"a typed name turns Save on and holds a swipe", editor.navigationItem.rightBarButtonItem.enabled && editor.modalInPresentation);
-        [editor performSelector:@selector(useCover:) withObject:redSquare()];
+        [editor performSelector:@selector(pickCover:) withObject:^UIImage *{ return redSquare(); }];
+        CHECK(@"Save waits for a picked cover to be made", !editor.navigationItem.rightBarButtonItem.enabled);
         CHECK(@"a picked cover is not stored before Save", !SGLocalFileEditFor(kURI));
     });
     after(7, ^{ shot(@"edited"); });
@@ -176,7 +181,7 @@ static UIImage *redSquare(void) {
         UIViewController *editor = [self editorOver:player];
         UIAlertController *confirm = (UIAlertController *)editor.presentedViewController;
         CHECK(@"a swipe away with changes asks first", [confirm isKindOfClass:UIAlertController.class] && confirm.preferredStyle == UIAlertControllerStyleActionSheet
-              && [confirm.actions.firstObject.title isEqualToString:@"Discard changes"]);
+              && [confirm.actions.firstObject.title isEqualToString:@"Discard Changes"]);
         shot(@"discard");
     });
     after(19, ^{

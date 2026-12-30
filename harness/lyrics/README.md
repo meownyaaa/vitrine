@@ -43,11 +43,11 @@ A real file goes in with `-file /path/song.ttml`: the simulator reads the Mac's 
 `-perf LABEL` logs the view's per frame cost (its display link's `tick`) every 240 frames; run with
 `simctl launch --console` to read it. `-dump 1` prints the lines as read, with their pronunciations,
 translations and romanized readings, and quits. `-romanise 1` asserts the romanized readings
-(`Shared/Lyrics/Romanise.m`) and quits with the number that failed. `-openMenu 3` opens the pronunciation and translation menu three seconds in,
+(`Shared/Lyrics/Romanise.m`) and quits with the number that failed. `-openMenu 3` opens the corner button's menu three seconds in,
 `-toggleAt 3` switches both over as the menu would, and `-light 1` puts the window in light mode.
 
 A screen recording catches the motion: `simctl io <udid> recordVideo -f run.mp4`, then e.g.
 `ffmpeg -i run.mp4 -vf "fps=10,crop=1206:520:0:560,scale=233:-1,tile=12x1" -frames:v 1 strip.png`.
 
 What it does not cover: Spotify's pages around the view (the player's stage is only its size, `-player 1`),
-the lyrics arriving late or changing track, and the device's frame pacing.
+changing track, and the device's frame pacing.

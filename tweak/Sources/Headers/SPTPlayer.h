@@ -20,6 +20,16 @@
 @property (nonatomic, readonly) BOOL shufflingContext;
 @property (nonatomic, readonly) BOOL repeatingContext;
 @property (nonatomic, readonly) BOOL repeatingTrack;
+@property (nonatomic, readonly, copy) NSDictionary<NSString *, NSString *> *modes;   // "jam" is "off" outside one
+@end
+
+// What Spotify refuses for what plays (a radio, a Free account, another device): the reasons, none where it allows the
+// change. With Spoof Premium on, Shared/AdBlock/RadioModes.m leaves out those it gets around.
+@interface SPTPlayerRestrictions : NSObject
+@property (nonatomic, readonly, copy) NSSet<NSString *> *disallowTogglingShuffleReasons;
+@property (nonatomic, readonly, copy) NSSet<NSString *> *disallowTogglingRepeatContextReasons;
+@property (nonatomic, readonly, copy) NSSet<NSString *> *disallowTogglingRepeatTrackReasons;
+@property (nonatomic, readonly) BOOL disallowSkippingToNextTrack, disallowSetQueue, disallowSeeking;
 @end
 
 // Spotify's own sleep timer as the player core reports it: es_sleep_timer.proto's oneof, which the state
@@ -30,12 +40,20 @@
 @property (nonatomic, readonly) NSDate *timestamp;
 @end
 
+// Which page a play command came from.
+@interface SPTPlayOrigin : NSObject
+@property (nonatomic, readonly, copy) NSString *featureIdentifier;
+@end
+
 @interface SPTPlayerState : NSObject
+@property (nonatomic, readonly) SPTPlayOrigin *playOrigin;
 @property (nonatomic, readonly) SPTPlayerTrack *track;
 // Nil while the core reports none.
 @property (nonatomic, readonly) SPTSleepTimer *sleepTimer;
 @property (nonatomic, readonly) id contextURI;
+@property (nonatomic, readonly, copy) NSDictionary *contextMetadata;
 @property (nonatomic, readonly) SPTPlayerOptions *options;
+@property (nonatomic, readonly) SPTPlayerRestrictions *restrictions;
 @property (nonatomic, readonly) BOOL isPaused;
 @property (nonatomic, readonly) BOOL isPlaying;
 @property (nonatomic, readonly) BOOL isLoading;
@@ -68,4 +86,8 @@
 - (id)setShufflingContext:(BOOL)on;
 - (id)setRepeatingContext:(BOOL)on;
 - (id)setRepeatingTrack:(BOOL)on;
+@end
+
+@protocol SGPlayerSleepTimerControl
+- (void)setSleepTimer:(NSUInteger)type durationSeconds:(id)seconds options:(id)options loggingParams:(id)logging;
 @end

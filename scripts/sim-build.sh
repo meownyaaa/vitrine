@@ -11,11 +11,16 @@
 # SG_DRIVER=1 builds the tweak with the phone driver, on port 8086: PHONE_PORT=8086 scripts/phone.py state.
 # SIM_PORT=8087 moves it, so two simulators can run their drivers at once.
 #
+# The simulator's volume is set to 0; SIM_VOLUME=60 is its usual one.
+#
+# EEVEE_ICONS=1 adds the icons of --eevee-icons (docs/eevee-icons.md).
+#
 # Needs: full Xcode with an iOS Simulator runtime, Theos in $THEOS, gmake.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${SIM_PORT:-8086}"
+[ "$PORT" != 8085 ] || { echo "SIM_PORT=8085 is the phone's port (scripts/phone.py): take another" >&2; exit 1; }
 export THEOS="${THEOS:-$HOME/theos}"
 IN="" TWEAK=1 DEVICE="Vitrine" LAUNCH=1
 while [ $# -gt 0 ]; do
@@ -23,7 +28,7 @@ while [ $# -gt 0 ]; do
     --no-tweak) TWEAK=0; shift ;;
     --device) DEVICE="$2"; shift 2 ;;
     --no-launch) LAUNCH=0; shift ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) IN="$1"; shift ;;
   esac
 done
@@ -80,7 +85,12 @@ app.update(overlay)
 plistlib.dump(app, open(sys.argv[2], 'wb'))
 PY
   # The alternate icons pipeline.sh adds, so that the App icon page shows here too.
-  "$ROOT/scripts/add-icons.sh" "$APP"
+  EEVEE_DIR=""
+  if [ "${EEVEE_ICONS:-0}" = 1 ]; then
+    EEVEE_DIR="$ROOT/out/.eevee-icons"
+    "$ROOT/scripts/eevee-icons.sh" "$EEVEE_DIR"
+  fi
+  "$ROOT/scripts/add-icons.sh" "$APP" ${EEVEE_DIR:+"$EEVEE_DIR"}
 fi
 
 echo "==> iOS -> iOS Simulator"
@@ -175,13 +185,18 @@ echo "==> installing on $DEVICE ($UDID)"
 # An install over the last one keeps its data (a login). CLEAN_DATA=1 starts from a fresh container.
 [ -z "${CLEAN_DATA:-}" ] || xcrun simctl uninstall "$UDID" com.spotify.client 2>/dev/null || true
 xcrun simctl install "$UDID" "$APP"
+# The simulator's own volume, which a boot puts back to 60. It holds for all sound, whatever is in the app.
+VOLUME="$HOME/Library/Developer/CoreSimulator/Devices/$UDID/data/var/run/simulatoraudio/audiosettings.plist"
+for _ in $(seq 40); do [ -f "$VOLUME" ] && break; sleep 0.5; done
+plutil -replace sim_volume -integer "${SIM_VOLUME:-0}" "$VOLUME"
+echo "==> volume of $DEVICE: ${SIM_VOLUME:-0} (SIM_VOLUME=60 to hear it)"
 [ "$LAUNCH" = 1 ] || exit 0
 xcrun simctl terminate "$UDID" com.spotify.client 2>/dev/null || true
 xcrun simctl launch "$UDID" com.spotify.client
 echo "log:        xcrun simctl spawn $UDID log stream --style compact --predicate 'process == \"Spotify\"'"
 echo "screenshot: xcrun simctl io $UDID screenshot shot.png"
 if [ "${SG_DRIVER:-0}" = 1 ]; then
-  # scripts/phone.py starts iproxy to the phone when nothing answers on its port, so wait for the app's.
+  # scripts/phone.py refuses a simulator's port that nothing answers on, so wait for the app's.
   for _ in $(seq 60); do nc -z 127.0.0.1 "$PORT" 2>/dev/null && break; sleep 0.5; done
   nc -z 127.0.0.1 "$PORT" 2>/dev/null && echo "driver:     PHONE_PORT=$PORT scripts/phone.py state" || echo "the driver did not open port $PORT" >&2
 fi

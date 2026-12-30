@@ -1,4 +1,4 @@
-// SGRMinimizeStep on the Mac: cc -I../../tweak/Sources/Redesigned/Navbar minimize-check.c -o build/minimize-check && build/minimize-check
+// When a page's scroll minimizes the tab bar and brings it back (SGRMinimizeStep). `make check` runs it.
 #include <assert.h>
 #include <stdio.h>
 #include "MinimizeStep.h"
@@ -25,6 +25,12 @@ int main(void) {
     assert(step(&t, 2000));          // springing back is not a scroll up
     assert(!step(&t, -100));         // the top always expands
     assert(!step(&t, -140));         // pulled past the top
+
+    // The page got shorter under a minimized bar and was pulled up with it: no scroll up. One after that is.
+    SGRMinimizeTrack c = {0, false};
+    assert(SGRMinimizeStep(&c, 1000, 0, 1000));
+    assert(SGRMinimizeStep(&c, 960, 0, 960));
+    assert(!SGRMinimizeStep(&c, 936, 0, 960));
 
     SGRMinimizeTrack s = {0, false}; // a page with almost nothing to scroll
     assert(!SGRMinimizeStep(&s, 80, 0, 100));

@@ -18,14 +18,15 @@
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Home.h"
+#import "Redesigned/Theme/AppLook.h"
 
 // How far the cover sits in from the tile's top, bottom and leading edges, and its corners there (the reference's
 // 37pt covers at 5pt in, with corners of about 6).
 static const CGFloat kInset = 5, kCoverRadius = 6, kCoverRadiusBefore = 4;   // Before: with the Home look off.
-const CGFloat SGRHomeTileRadius = 14;
+CGFloat SGRHomeTileRadius = 14;
 // The glass rim: a hairline of white around the tile, lit at the top and bottom edges and faint along the sides,
 // as the reference's pills are (brightness 178 over a fill of 65 in the first pixel row, none at the sides).
-static const CGFloat kRimAlpha = 0.5, kRimSideShare = 0.3;
+static const CGFloat kRimWidth = 1.5, kRimAlpha = 0.5, kRimSideShare = 0.3;   // half the width lies outside the tile's own corner mask
 
 static char kGlassKey, kGlassSizeKey, kSurfaceKey, kImageKey, kShownKey, kTitleKey, kMineKey, kPlayingKey, kRimKey;
 static void rim(UIView *surface);
@@ -109,28 +110,61 @@ static UIView *surfaceIn(UIView *tile, UIView *fill) {
     return surface;
 }
 
-// The rim is a 1pt white border on a layer over the surface, its mask a vertical gradient opaque at the top and
-// bottom edges and kRimSideShare in between, so the sides carry a faint line and the edges the lit one.
+// The rim is a white border under a vertical gradient, opaque at the top and bottom edges and kRimSideShare in between, so
+// the sides carry a faint line and the edges the lit one. It is drawn once into an image that stretches between its corners:
+// as a border layer with a mask, all eight tiles were masked again in every frame of the playing indicator.
+static UIImage *rimImage(CGFloat height) {
+    static NSMutableDictionary<NSNumber *, UIImage *> *images;
+    if (!images) images = [NSMutableDictionary dictionary];
+    UIImage *image = images[@(height)];
+    if (image) return image;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+    CGFloat pixel = 1 / format.scale;
+    CGFloat whole = floor(kRimWidth / pixel) * pixel;
+    // As far as the corner's curve reaches along an edge. A look with square tiles has none.
+    CGFloat corner = MAX(whole, round((SGRHomeTileRadius * 1.528665 - kRimWidth / 2) / pixel) * pixel);
+    CGRect bounds = CGRectMake(0, 0, 2 * corner + 4 * pixel, height);
+    CALayer *border = [CALayer layer];
+    border.frame = bounds;
+    border.borderWidth = kRimWidth;
+    border.borderColor = [UIColor colorWithWhite:1 alpha:kRimAlpha].CGColor;
+    border.cornerCurve = kCACornerCurveContinuous;
+    border.cornerRadius = SGRHomeTileRadius;
+    CAGradientLayer *mask = [CAGradientLayer layer];
+    UIColor *edge = UIColor.whiteColor, *side = [UIColor colorWithWhite:1 alpha:kRimSideShare];
+    mask.colors = @[(id)edge.CGColor, (id)side.CGColor, (id)side.CGColor, (id)edge.CGColor];
+    mask.locations = @[@0, @0.2, @0.8, @1];
+    mask.frame = bounds;
+    border.mask = mask;
+    image = [[[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:format] imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [border renderInContext:context.CGContext];
+        // A border's part of a pixel (4.5 at 3x) is not drawn on screen along the top and the left side of its layer
+        // between the corners, and is along the other two.
+        CGContextClearRect(context.CGContext, CGRectMake(corner, whole, bounds.size.width - 2 * corner, pixel));
+        CGContextClearRect(context.CGContext, CGRectMake(whole, corner, pixel, height - 2 * corner));
+    }];
+    images[@(height)] = image;
+    return image;
+}
+
 static void rim(UIView *surface) {
-    CALayer *border = objc_getAssociatedObject(surface, &kRimKey);
-    if (!border) {
-        border = [CALayer layer];
-        // Half of it lies outside the tile's own corner mask.
-        border.borderWidth = 1.5;
-        border.borderColor = [UIColor colorWithWhite:1 alpha:kRimAlpha].CGColor;
-        border.cornerCurve = kCACornerCurveContinuous;
-        CAGradientLayer *mask = [CAGradientLayer layer];
-        UIColor *edge = UIColor.whiteColor, *side = [UIColor colorWithWhite:1 alpha:kRimSideShare];
-        mask.colors = @[(id)edge.CGColor, (id)side.CGColor, (id)side.CGColor, (id)edge.CGColor];
-        mask.locations = @[@0, @0.2, @0.8, @1];
-        border.mask = mask;
-        [surface.layer addSublayer:border];
-        objc_setAssociatedObject(surface, &kRimKey, border, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CALayer *layer = objc_getAssociatedObject(surface, &kRimKey);
+    if (!layer) {
+        layer = [CALayer layer];
+        [surface.layer addSublayer:layer];
+        objc_setAssociatedObject(surface, &kRimKey, layer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    CGRect bounds = surface.bounds;
+    if (CGRectEqualToRect(layer.frame, bounds) || CGRectIsEmpty(bounds)) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    if (!CGRectEqualToRect(border.frame, surface.bounds)) border.frame = border.mask.frame = surface.bounds;
-    if (border.cornerRadius != SGRHomeTileRadius) border.cornerRadius = SGRHomeTileRadius;
+    UIImage *image = rimImage(bounds.size.height);
+    layer.frame = bounds;
+    layer.contents = (id)image.CGImage;
+    layer.contentsScale = image.scale;
+    // The middle two of the four pixels between the corners stretch.
+    CGFloat width = CGImageGetWidth(image.CGImage);
+    layer.contentsCenter = CGRectMake((width / 2 - 1) / width, 0, 2 / width, 1);
     [CATransaction commit];
 }
 
@@ -149,7 +183,8 @@ static void inset(UIView *square) {
     if (layer.cornerCurve != kCACornerCurveContinuous) layer.cornerCurve = kCACornerCurveContinuous;
     if (!layer.masksToBounds) layer.masksToBounds = YES;
 
-    CGAffineTransform follow = CGAffineTransformMakeTranslation(-square.bounds.size.width * (1 - scale) / 2, 0);
+    CGFloat over = square.bounds.size.width * (1 - scale) / 2;
+    CGAffineTransform follow = CGAffineTransformMakeTranslation(SGRRightToLeft(square) ? over : -over, 0);
     BOOL after = NO;
     for (UIView *sibling in square.superview.subviews) {
         if (sibling == square) {
@@ -179,25 +214,29 @@ static void retitle(UIView *tile) {
         objc_setAssociatedObject(tile, &kMineKey, mine, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     // 13pt: the reference's "DRIP" is 27px of cap height at 3px/pt.
-    UIFont *font = SGRFont(UIFontTextStyleFootnote, UIFontWeightSemibold, UIContentSizeCategoryLarge);
+    UIFont *font = SGRFont(UIFontTextStyleFootnote, UIFontWeightSemibold, UIContentSizeCategoryExtraExtraLarge);
     if (![mine.font isEqual:font]) mine.font = font;
     NSString *text = ((UILabel *)theirs).text;
     if (text ? ![mine.text isEqualToString:text] : mine.text != nil) mine.text = text;
     if (theirs.alpha != 0) theirs.alpha = 0;
     if (mine.superview != tile) [tile addSubview:mine];
 
-    CGFloat x = CGRectGetMinX([theirs convertRect:theirs.bounds toView:tile]);
-    CGFloat end = tile.bounds.size.width - kTrailing;
+    BOOL rtl = SGRRightToLeft(tile);
+    CGRect place = [theirs convertRect:theirs.bounds toView:tile];
+    // The two sides of the title, the one after the cover and the tile's far one: right to left they change places.
+    CGFloat x = rtl ? kTrailing : CGRectGetMinX(place);
+    CGFloat end = rtl ? CGRectGetMaxX(place) : tile.bounds.size.width - kTrailing;
     UIView *playing = SGRFindByIdentifier(tile, @"Shortcut.Card.Home.Content.playback", &kPlayingKey);
     if (playing && !playing.hidden) {
         CGAffineTransform was = playing.transform;
         playing.transform = CGAffineTransformIdentity;
         CGRect base = [playing.superview convertRect:playing.frame toView:tile];
         // Laid out by Spotify: after the title, with a size. Before that it sits at the row's origin.
-        if (base.size.width > 0 && CGRectGetMinX(base) > x) {
-            CGAffineTransform moved = CGAffineTransformMakeTranslation(end - CGRectGetMaxX(base), 0);
+        if (base.size.width > 0 && (rtl ? CGRectGetMaxX(base) < end : CGRectGetMinX(base) > x)) {
+            CGAffineTransform moved = CGAffineTransformMakeTranslation(rtl ? x - CGRectGetMinX(base) : end - CGRectGetMaxX(base), 0);
             playing.transform = CGAffineTransformEqualToTransform(was, moved) ? was : moved;
-            end = CGRectGetMinX(base) + moved.tx - SGRGrid;
+            if (rtl) x += base.size.width + SGRGrid;
+            else end = CGRectGetMinX(base) + moved.tx - SGRGrid;
         } else {
             playing.transform = was;
         }
@@ -227,6 +266,7 @@ void SGRHomeUnstyleTile(UIView *button) {
 
 static void tint(UIView *tile, UIView *surface, UIColor *color, BOOL animated) {
     color = color ?: untinted();
+    if (SGRLookNow().tile) color = SGRLookNow().tile(color);
     if ([surface.backgroundColor isEqual:color]) return;
     if (!animated || !tile.window) {
         surface.backgroundColor = color;

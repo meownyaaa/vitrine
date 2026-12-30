@@ -4,7 +4,8 @@
 
 NSArray<NSString *> *SGGestureActionNames(void) {
     return @[@"Nothing", @"Seek back", @"Seek forward", @"Play or pause", @"Next track",
-             @"Previous track", @"Shuffle", @"Repeat"];
+             @"Previous track", @"Shuffle", @"Repeat",
+             @"Like"];
 }
 
 NSArray<NSString *> *SGGestureSplitNames(void) {
@@ -16,7 +17,8 @@ NSArray<NSNumber *> *SGGestureStepChoices(void) {
 }
 
 NSInteger SGGestureSplit(void) {
-    return SGInt(SGKeyGestureSplit, 1);   // three columns
+    NSInteger split = SGInt(SGKeyGestureSplit, 1);   // three columns
+    return split >= 0 && split < (NSInteger)SGGestureSplitNames().count ? split : 1;
 }
 
 NSInteger SGGestureStepChoice(void) {

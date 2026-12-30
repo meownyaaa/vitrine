@@ -39,6 +39,7 @@ BOOL SGFlag(NSString *key, BOOL fallback) {
     return getenv("LSL") != NULL;
 }
 void SGPrefsChanged(void) {}
+void SGObservePrefs(void (^changed)(void)) {}
 BOOL SGIsLiveContainer(void) { return NO; }
 NSBundle *SGHostBundle(void) { return NSBundle.mainBundle; }
 // The Vitrine Addon's large cover is not there.
@@ -185,6 +186,29 @@ static void translation(void) {
     sg_lines = was;
 }
 
+// A speed Spotify has no word of: the system's bar runs at it from where it is, and so do the lines.
+static void newRate(BOOL lyrics) {
+    MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
+    CFAbsoluteTime setAt = CFAbsoluteTimeGetCurrent();
+    center.nowPlayingInfo = spotifyInfo(@"Song", 56, 1);
+    runFor(0.5);
+    double expected = 56 + CFAbsoluteTimeGetCurrent() - setAt;
+    SGNowPlayingSetRate(8);
+    check([sg_system[MPNowPlayingInfoPropertyPlaybackRate] doubleValue] == 8 && fabs(systemElapsed() - expected) < 0.2,
+          [NSString stringWithFormat:@"the new rate is sent, from %.2f s", systemElapsed()]);
+    if (lyrics) {
+        runFor(1);
+        check([sg_system[MPMediaItemPropertyArtist] isEqual:@"Later"], @"and the line 3.5 s on is up within a second");
+    }
+    NSUInteger sets = sg_sets;
+    SGNowPlayingSetRate(8);
+    check(sg_sets == sets, @"the same rate is not sent again");
+    center.nowPlayingInfo = spotifyInfo(@"Song", 70, 0);
+    sets = sg_sets;
+    SGNowPlayingSetRate(2);
+    check(sg_sets == sets, @"nor is one while the song stands still");
+}
+
 // Two tracks with one title: what the first had must not stay on the second's info once it is cleared.
 static void sameTitle(void) {
     MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
@@ -220,6 +244,53 @@ static void sameTitle(void) {
     SGNowPlayingSetExtras(@"lyrics", nil, nil);
     check(!sg_system[key] && [sg_system[@"other"] isEqual:@"kept"], @"another owner's extra stays on");
     SGNowPlayingSetExtras(@"haptics", nil, nil);
+
+    // The next song's extras, or its having none, set while the info is still the last one's.
+    for (int i = 0; i < 2; i++) {
+        center.nowPlayingInfo = spotifyInfo(@"Intro", 0, 0);
+        SGNowPlayingSetExtras(@"lyrics", @{key: @"fifth"}, @"Intro");
+        SGNowPlayingSetExtras(@"lyrics", i ? nil : @{key: @"sixth"}, @"Outro");
+        center.nowPlayingInfo = spotifyInfo(@"Intro", 0, 0);
+        check([sg_system[key] isEqual:@"fifth"], @"the last song's info written afresh has its extra back");
+        SGNowPlayingSetExtras(@"lyrics", nil, nil);
+        check(!sg_system[key], @"cleared for no song, it goes at once");
+        center.nowPlayingInfo = spotifyInfo(@"Intro", 0, 0);
+        check(!sg_system[key], @"and does not come back");
+    }
+}
+
+static MPMediaItemArtwork *artworkOf(UIColor *color) {
+    UIImage *image = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(64, 64)] imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [color setFill];
+        [context fillRect:CGRectMake(0, 0, 64, 64)];
+    }];
+    return [[MPMediaItemArtwork alloc] initWithBoundsSize:image.size requestHandler:^UIImage *(CGSize size) { return image; }];
+}
+
+// Spotify's placeholder, then the cover, each a new artwork object under one title: told once each, and told apart by look.
+static void coverAfterPlaceholder(void) {
+    MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
+    __block NSUInteger told = 0;
+    id watch = [NSNotificationCenter.defaultCenter addObserverForName:SGNowPlayingCoverDidChangeNotification object:nil queue:nil
+                                                           usingBlock:^(NSNotification *note) { told++; }];
+    void (^send)(MPMediaItemArtwork *) = ^(MPMediaItemArtwork *artwork) {
+        NSMutableDictionary *info = [spotifyInfo(@"Song", 70, 0) mutableCopy];
+        info[MPMediaItemPropertyArtwork] = artwork;
+        center.nowPlayingInfo = info;
+        runFor(0.1);
+    };
+    NSString *placeholder, *cover, *again;
+    MPMediaItemArtwork *gray = artworkOf(UIColor.grayColor), *red = artworkOf(UIColor.redColor), *sameRed = artworkOf(UIColor.redColor);
+    send(gray);
+    check(SGNowPlayingCover(@"Song", &placeholder) != nil && told == 1, @"a placeholder is told of and read");
+    send(gray);
+    check(told == 1, @"the same artwork sent again is not told of");
+    check(!SGNowPlayingCover(@"Other", NULL), @"nothing is read for another title");
+    send(red);
+    check(SGNowPlayingCover(@"Song", &cover) != nil && told == 2 && ![cover isEqualToString:placeholder], @"the cover after it is told of, with a mark of its own");
+    send(sameRed);
+    check(SGNowPlayingCover(@"Song", &again) != nil && [again isEqualToString:cover], @"the same cover in a new object keeps its mark");
+    [NSNotificationCenter.defaultCenter removeObserver:watch];
 }
 
 int main(void) {
@@ -237,7 +308,9 @@ int main(void) {
         if (lyrics) progressBar();
         if (lyrics) titleRow(joined);
         if (lyrics) translation();
+        newRate(lyrics);
         sameTitle();
+        coverAfterPlaceholder();
         printf(failures ? "%d failed\n" : "all passed\n", failures);
         return failures ? 1 : 0;
     }

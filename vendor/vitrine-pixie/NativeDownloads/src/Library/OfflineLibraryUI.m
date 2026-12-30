@@ -9,10 +9,12 @@
 #import "OfflineLibrarySelection.h"
 #import "OfflineLibraryChrome.h"
 #import "OfflineLibraryProgress.h"
+#import "OfflineBackup.h"
 #import "DiagnosticTrace.h"
 #import "../UI/ArtistDownloadComponents.h"
 #import "../UI/ArtistListAppearance.h"
 #import "PixiePageController.h"
+#import "VitrineLook.h"
 #import "Localization.h"
 #import "PixieFeedback.h"
 #import <QuartzCore/QuartzCore.h>
@@ -183,11 +185,16 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     });
     [root updateLoading];
 }
+// The library's pages: those on the stack, and the root while it stands inside another page.
+- (NSArray<UIViewController *> *)pages {
+    NSArray *stack=self.navigation.viewControllers?:@[];
+    return self.root && ![stack containsObject:self.root]?[stack arrayByAddingObject:self.root]:stack;
+}
 - (void)refresh {
     NSMutableDictionary *byURI=NSMutableDictionary.dictionary,*byArtist=NSMutableDictionary.dictionary;
     for(NSDictionary *row in self.tracks)byURI[row[@"uri"]]=row;
     for(NSDictionary *artist in self.artists)byArtist[artist[@"key"]]=artist;
-    for(UIViewController *controller in self.navigation.viewControllers) {
+    for(UIViewController *controller in self.pages) {
         if([controller isKindOfClass:SAPOfflineLibraryController.class]) {
             SAPOfflineLibraryController *page=(id)controller;
             if(page.level>0&&self.tracks) {
@@ -217,11 +224,11 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     }
 }
 - (void)refreshSelection {
-    for(UIViewController *controller in self.navigation.viewControllers)
+    for(UIViewController *controller in self.pages)
         if([controller isKindOfClass:SAPOfflineLibraryController.class] && controller.isViewLoaded)[(SAPOfflineLibraryController *)controller refreshSelection];
 }
 - (void)refreshProgress {
-    for(UIViewController *controller in self.navigation.viewControllers)
+    for(UIViewController *controller in self.pages)
         if([controller isKindOfClass:SAPOfflineLibraryController.class] && controller.isViewLoaded) {
             SAPOfflineLibraryController *page=(id)controller;[page updateToolbar];
             if(page.level==2)for(NSIndexPath *path in page.tableView.indexPathsForVisibleRows)
@@ -243,7 +250,7 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     [alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Not now") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Clear Spotify cache") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){[weakSelf clearSpotifyCache];}]];
     alert.preferredAction=alert.actions.lastObject;
-    [self.navigation.topViewController presentViewController:alert animated:YES completion:nil];
+    SAPPresentAlert(self.navigation.topViewController,alert);
 }
 - (void)clearSpotifyCache {
     __weak typeof(self) weakSelf=self;
@@ -312,7 +319,7 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
             if(weakSummary.presentingViewController)[weakSummary dismissViewControllerAnimated:YES completion:deliver];else deliver();
         }]];
         [summary addAction:[UIAlertAction actionWithTitle:SAPT(@"Cancel") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *a){[self releasePendingPackage];}]];
-        [self.navigation.topViewController presentViewController:summary animated:YES completion:nil];
+        SAPPresentAlert(self.navigation.topViewController,summary);
     }else[self deliverPackage:package save:self.pendingSave];
 }
 - (void)deliverPackage:(NSURL *)package save:(BOOL)save {
@@ -439,6 +446,7 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
 - (void)viewDidLoad {
     [super viewDidLoad];self.overrideUserInterfaceStyle=UIUserInterfaceStyleDark;
     self.tableView.backgroundColor=UIColor.blackColor;self.tableView.rowHeight=UITableViewAutomaticDimension;self.tableView.estimatedRowHeight=76;
+    const SAPVitrine *look=SAPVitrineLook();if(look)look->SGDressTable(self.tableView);
     self.tableView.sectionHeaderHeight=UITableViewAutomaticDimension;self.tableView.estimatedSectionHeaderHeight=52;
     if(@available(iOS 16.0,*))self.tableView.selfSizingInvalidation=UITableViewSelfSizingInvalidationEnabled;
     self.loadingBackground=[UIView new];self.loadingBackground.backgroundColor=UIColor.blackColor;self.tableView.backgroundView=self.loadingBackground;
@@ -451,7 +459,7 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     self.exportToolbar.standardAppearance=appearance;self.exportToolbar.compactAppearance=appearance;
     if(@available(iOS 15.0,*))self.exportToolbar.scrollEdgeAppearance=appearance;
     self.loadingLabel=[UILabel new];self.loadingLabel.numberOfLines=0;self.loadingLabel.textAlignment=NSTextAlignmentCenter;
-    self.loadingLabel.textColor=UIColor.secondaryLabelColor;self.loadingLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleBody];self.loadingLabel.adjustsFontForContentSizeCategory=YES;
+    self.loadingLabel.textColor=SAPSubtitleColor();self.loadingLabel.font=SAPTitleFont(UIFontTextStyleBody);self.loadingLabel.adjustsFontForContentSizeCategory=YES;
     self.loadingSpinner=[[UIActivityIndicatorView alloc]initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];self.loadingSpinner.hidesWhenStopped=YES;
     UIStackView *loading=[[UIStackView alloc]initWithArrangedSubviews:@[self.loadingLabel,self.loadingSpinner]];
     loading.axis=UILayoutConstraintAxisVertical;loading.alignment=UIStackViewAlignmentCenter;loading.spacing=12;loading.translatesAutoresizingMaskIntoConstraints=NO;
@@ -463,7 +471,7 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     self.exportMenu=[self buildExportMenu];
     self.deleteButton=[[UIBarButtonItem alloc]initWithTitle:SAPT(@"Delete") style:UIBarButtonItemStylePlain target:self action:@selector(deleteSelection)];self.deleteButton.tintColor=UIColor.systemRedColor;
     if(self.level==0) {
-        UIBarButtonItem *refresh=[[UIBarButtonItem alloc]initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshCatalog)];refresh.tintColor=UIColor.whiteColor;
+        UIBarButtonItem *refresh=[[UIBarButtonItem alloc]initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshCatalog)];
         self.navigationItem.rightBarButtonItems=@[self.selectButton,refresh];
     }else self.navigationItem.rightBarButtonItem=self.selectButton;
     self.catalogDataSource=[[UITableViewDiffableDataSource alloc]initWithTableView:self.tableView cellProvider:^UITableViewCell *(UITableView *table,NSIndexPath *path,NSString *identifier){
@@ -530,7 +538,10 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     [super viewWillDisappear:animated];[self.bottomChrome detach];self.exportToolbar.hidden=YES;
 }
 - (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];[self updateBottomControls];[self updateProgressPanel];if(self.level==0 && !self.state.catalogCancel && !self.state.catalogGeneration)[self.state load];
+    [super viewDidAppear:animated];[self updateBottomControls];[self updateProgressPanel];
+    // A second library, opened from the page this one stands in, may have deleted tracks since.
+    NSArray *cached=SAPOfflineLibraryCachedTracks();
+    if(self.level==0 && !self.state.catalogCancel && (!self.state.catalogGeneration || (cached && ![cached isEqualToArray:self.state.tracks])))[self.state load];
 }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];[self.bottomChrome detach];
@@ -608,8 +619,15 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     if(self.exportToolbar.items.firstObject!=self.deleteButton)self.exportToolbar.items=@[self.deleteButton,[UIBarButtonItem flexibleSpaceItem],self.exportButton];
     [self updateBottomControls];[self updateProgressPanel];
 }
+// On screen as the top page, or inside it (Spotify's Download Center, which hides the view around it).
+- (BOOL)isOnTopPage {
+    for(UIView *view=self.view;view;view=view.superview)if(view.hidden)return NO;
+    UIViewController *page=self,*top=self.navigationController.topViewController;
+    while(page && page!=top)page=page.parentViewController;
+    return page!=nil;
+}
 - (void)updateBottomControls {
-    if(self.updatingBottomControls || !self.isViewLoaded || !self.view.window || self.navigationController.topViewController!=self)return;
+    if(self.updatingBottomControls || !self.isViewLoaded || !self.view.window || !self.isOnTopPage)return;
     self.updatingBottomControls=YES;
     UIView *host=self.navigationController.view;[self.bottomChrome attachToView:host];
     BOOL visible=self.state.selecting;
@@ -651,7 +669,7 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     self.state.pendingSave=NO;[self.state reviewPackage];
 }
 - (void)updateProgressPanel {
-    if(self.updatingProgressPanel || !self.isViewLoaded || !self.view.window || self.navigationController.topViewController!=self)return;
+    if(self.updatingProgressPanel || !self.isViewLoaded || !self.view.window || !self.isOnTopPage)return;
     self.updatingProgressPanel=YES;
     NSDictionary *snapshot=[self.state.progressModel snapshotForTracks:self.level==0?nil:self.scope];
     BOOL deleting=self.state.deleteProgress!=nil,visible=deleting||[snapshot[@"visible"]boolValue];
@@ -662,18 +680,20 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     }
     if(!self.progressHeader) {
         self.progressHeader=UIView.new;self.progressHeader.autoresizingMask=UIViewAutoresizingFlexibleWidth;
-        self.progressPanel=UIView.new;self.progressPanel.backgroundColor=[UIColor colorWithWhite:1 alpha:0.1008];self.progressPanel.translatesAutoresizingMaskIntoConstraints=NO;
-        self.progressPanel.layer.cornerRadius=24;self.progressPanel.layer.cornerCurve=kCACornerCurveContinuous;
-        self.progressTitle=UILabel.new;self.progressTitle.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];self.progressTitle.textColor=UIColor.labelColor;self.progressTitle.adjustsFontForContentSizeCategory=YES;
+        const SAPVitrine *look=SAPVitrineLook();
+        self.progressPanel=UIView.new;self.progressPanel.backgroundColor=look?look->SGCardBackground():[UIColor colorWithWhite:1 alpha:0.1008];self.progressPanel.translatesAutoresizingMaskIntoConstraints=NO;
+        self.progressPanel.layer.cornerRadius=look?*look->SGCardRadius:24;self.progressPanel.layer.cornerCurve=kCACornerCurveContinuous;
+        self.progressTitle=UILabel.new;self.progressTitle.font=SAPTitleFont(UIFontTextStyleFootnote);self.progressTitle.textColor=UIColor.labelColor;self.progressTitle.adjustsFontForContentSizeCategory=YES;
         self.progressTitle.numberOfLines=1;self.progressTitle.lineBreakMode=NSLineBreakByTruncatingTail;
-        self.progressDetail=UILabel.new;self.progressDetail.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];self.progressDetail.textColor=UIColor.secondaryLabelColor;self.progressDetail.adjustsFontForContentSizeCategory=YES;
+        self.progressDetail=UILabel.new;self.progressDetail.font=SAPSubtitleFont(UIFontTextStyleCaption1);self.progressDetail.textColor=SAPSubtitleColor();self.progressDetail.adjustsFontForContentSizeCategory=YES;
         self.progressDetail.numberOfLines=1;self.progressDetail.lineBreakMode=NSLineBreakByTruncatingMiddle;
         for(UILabel *label in @[self.progressTitle,self.progressDetail]) {
             label.translatesAutoresizingMaskIntoConstraints=NO;[label setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         }
-        self.progressBar=[[UIProgressView alloc]initWithProgressViewStyle:UIProgressViewStyleDefault];self.progressBar.progressTintColor=UIColor.systemGreenColor;self.progressBar.translatesAutoresizingMaskIntoConstraints=NO;
+        self.progressBar=[[UIProgressView alloc]initWithProgressViewStyle:UIProgressViewStyleDefault];self.progressBar.progressTintColor=SAPAccentColor();self.progressBar.translatesAutoresizingMaskIntoConstraints=NO;
         // The buttons take their size from their titles at the reader's text size; the title label gives way.
         UIButtonConfiguration *button=[UIButtonConfiguration filledButtonConfiguration];button.buttonSize=UIButtonConfigurationSizeSmall;button.baseForegroundColor=UIColor.whiteColor;button.baseBackgroundColor=UIColor.systemGray4Color;button.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
+        if(look)button.titleTextAttributesTransformer=^NSDictionary *(NSDictionary *attributes){NSMutableDictionary *result=[attributes mutableCopy];result[NSFontAttributeName]=look->SGSubtitleFont();return result;};
         self.progressAction=[UIButton buttonWithConfiguration:button primaryAction:nil];[self.progressAction addTarget:self action:@selector(progressActionTapped) forControlEvents:UIControlEventTouchUpInside];
         self.progressShareAction=[UIButton buttonWithConfiguration:[button copy] primaryAction:nil];[self.progressShareAction addTarget:self action:@selector(progressShareTapped) forControlEvents:UIControlEventTouchUpInside];
         [self.progressShareAction setTitle:SAPT(@"Share") forState:UIControlStateNormal];
@@ -800,7 +820,7 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
     __weak typeof(self) weakSelf=self;__weak UIAlertController *weakConfirm=confirm;
     [confirm addAction:[UIAlertAction actionWithTitle:SAPT(@"Delete") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){[weakSelf afterDialog:weakConfirm perform:^{[weakSelf.state deleteRows:rows];}];}]];
     [confirm addAction:[UIAlertAction actionWithTitle:SAPT(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:confirm animated:YES completion:nil];
+    SAPPresentAlert(self,confirm);
 }
 - (void)afterDialog:(UIAlertController *)dialog perform:(dispatch_block_t)action {
     if(dialog.presentingViewController)[dialog dismissViewControllerAnimated:YES completion:action];else if(action)action();
@@ -834,7 +854,11 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
 }
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
     SAPArtistCategoryHeader *header=(id)[tableView dequeueReusableHeaderFooterViewWithIdentifier:@"OfflineCategory"];
-    if(!header)header=[[SAPArtistCategoryHeader alloc]initWithReuseIdentifier:@"OfflineCategory"];
+    if(!header){
+        header=[[SAPArtistCategoryHeader alloc]initWithReuseIdentifier:@"OfflineCategory"];
+        header.categoryTitle.font=SAPTitleFont(UIFontTextStyleHeadline);header.categoryTitle.textColor=SAPSubtitleColor();
+        header.selectionButton.tintColor=SAPAccentColor();
+    }
     [self configureHeader:header section:section];return header;
 }
 - (void)toggleSection:(UIButton *)button {
@@ -867,7 +891,11 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
         content.imageProperties.maximumSize=CGSizeMake(52,52);content.imageProperties.reservedLayoutSize=CGSizeMake(52,52);content.imageProperties.cornerRadius=artist?26:8;
         content.textProperties.numberOfLines=0;content.secondaryTextProperties.numberOfLines=0;
     }
-    content.text=title;content.secondaryText=subtitle;cell.contentConfiguration=content;SAPApplyArtistListRowBackground(cell);
+    content.text=title;content.secondaryText=subtitle;
+    const SAPVitrine *look=SAPVitrineLook();
+    if(look){content.textProperties.font=look->SGTitleFont();content.secondaryTextProperties.font=look->SGSubtitleFont();content.secondaryTextProperties.color=look->SGGrey();}
+    cell.contentConfiguration=content;SAPApplyArtistListRowBackground(cell);
+    if(look){UIBackgroundConfiguration *card=cell.backgroundConfiguration;card.backgroundColor=look->SGCardBackground();cell.backgroundConfiguration=card;}
     [self configureIndicator:cell rows:rows];
     if(!same && url.length) {
         __weak SAPOfflineArtworkCell *weakCell=cell;
@@ -880,24 +908,27 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
 }
 - (void)configureIndicator:(SAPOfflineArtworkCell *)cell rows:(NSArray<NSDictionary *> *)rows {
     if(![cell isKindOfClass:SAPOfflineArtworkCell.class])return;
+    const SAPVitrine *look=SAPVitrineLook();
     BOOL selected=rows.count>0 && SAPOfflineLibrarySelection(rows,self.state.selectedURIs,YES).count==rows.count;
-    NSString *symbol=nil,*label=nil;UIColor *color=UIColor.secondaryLabelColor;
-    if(self.state.selecting){symbol=selected?@"checkmark.circle.fill":@"circle";label=selected?SAPT(@"Selected"):SAPT(@"Not selected");if(selected)color=UIColor.systemGreenColor;}
+    NSString *symbol=nil,*label=nil;UIColor *color=SAPSubtitleColor();
+    if(self.state.selecting){symbol=selected?@"checkmark.circle.fill":@"circle";label=selected?SAPT(@"Selected"):SAPT(@"Not selected");if(selected)color=SAPAccentColor();}
     else if(self.level<2){symbol=@"chevron.right";label=SAPT(@"Open");}
     else {
         NSString *status=[self.state.progressModel stateForTrackURI:rows.firstObject[@"uri"]];
         if([status isEqual:@"queued"]){symbol=@"clock";label=SAPT(@"Queued for export");}
-        else if([status isEqual:@"preparing"]){symbol=@"arrow.up.circle";label=SAPT(@"Preparing export");color=UIColor.systemGreenColor;}
-        else if([status isEqual:@"converting"]){symbol=@"arrow.triangle.2.circlepath";label=SAPT(@"Converting to M4A");color=UIColor.systemGreenColor;}
-        else if([status isEqual:@"prepared"]){symbol=@"checkmark.circle";label=SAPT(@"Prepared");color=UIColor.systemGreenColor;}
-        else if([status isEqual:@"failed"]){symbol=@"exclamationmark.circle";label=SAPT(@"Export failed");color=UIColor.systemRedColor;}
+        else if([status isEqual:@"preparing"]){symbol=@"arrow.up.circle";label=SAPT(@"Preparing export");color=SAPAccentColor();}
+        else if([status isEqual:@"converting"]){symbol=@"arrow.triangle.2.circlepath";label=SAPT(@"Converting to M4A");color=SAPAccentColor();}
+        else if([status isEqual:@"prepared"]){symbol=@"checkmark.circle";label=SAPT(@"Prepared");color=SAPAccentColor();}
+        else if([status isEqual:@"failed"]){symbol=@"exclamationmark.circle";label=SAPT(@"Export failed");color=look?look->SGRed():UIColor.systemRedColor;}
         else if([status isEqual:@"cancelled"]){symbol=@"stop.circle";label=SAPT(@"Export cancelled");color=UIColor.systemOrangeColor;}
         else if([status isEqual:@"not_exported"]){symbol=@"minus.circle";label=SAPT(@"Not exported");}
     }
     BOOL created=!cell.staticIndicator;
     if(created)cell.staticIndicator=SAPArtistStateIcon(@"circle",UIColor.secondaryLabelColor,SAPT(@"Not selected"));
     if(created||![(label?:@"")isEqual:cell.staticIndicator.accessibilityLabel?:@""]) {
-        cell.staticIndicator.image=symbol?[UIImage systemImageNamed:symbol]:nil;cell.staticIndicator.tintColor=color;cell.staticIndicator.accessibilityLabel=label;
+        UIImageView *chevron=look && !self.state.selecting && self.level<2?look->SGChevronView():nil;
+        cell.staticIndicator.image=chevron?chevron.image:symbol?[UIImage systemImageNamed:symbol]:nil;cell.staticIndicator.tintColor=chevron?chevron.tintColor:color;
+        cell.staticIndicator.contentMode=chevron?UIViewContentModeCenter:UIViewContentModeScaleAspectFit;cell.staticIndicator.accessibilityLabel=label;
         cell.staticIndicator.hidden=symbol==nil;[cell setDownloadIndicator:cell.staticIndicator];cell.accessoryType=UITableViewCellAccessoryNone;
         cell.accessibilityTraits=UIAccessibilityTraitButton|(self.state.selecting&&selected?UIAccessibilityTraitSelected:0);
     }
@@ -933,11 +964,17 @@ static NSString *SAPOfflineTrackCount(NSUInteger count) {
 }
 @end
 
+static SAPOfflineLibraryController *SAPOfflineLibraryRoot(UINavigationController *navigation) {
+    SAPOfflineLibraryState *state=SAPOfflineLibraryState.new;state.navigation=navigation;state.originalToolbarHidden=navigation.toolbarHidden;
+    SAPOfflineLibraryController *root=SAPOfflineLibraryController.new;root.state=state;root.level=0;root.title=SAPT(@"Downloaded tracks");state.root=root;
+    return root;
+}
+UIViewController *SAPCreateOfflineLibrary(UINavigationController *navigation) {
+    return navigation && SAPOfflineAccessLastState()!=0?SAPOfflineLibraryRoot(navigation):nil;
+}
 void SAPShowOfflineLibrary(UIViewController *presenter) {
     if(!NSThread.isMainThread){dispatch_async(dispatch_get_main_queue(),^{SAPShowOfflineLibrary(presenter);});return;}
     UINavigationController *navigation=presenter.navigationController;
     if(!navigation || presenter.presentedViewController)return;
-    SAPOfflineLibraryState *state=SAPOfflineLibraryState.new;state.navigation=navigation;state.originalToolbarHidden=navigation.toolbarHidden;
-    SAPOfflineLibraryController *root=SAPOfflineLibraryController.new;root.state=state;root.level=0;root.title=SAPT(@"Downloaded tracks");state.root=root;
-    [navigation pushViewController:root animated:YES];
+    [navigation pushViewController:SAPOfflineLibraryRoot(navigation) animated:YES];
 }

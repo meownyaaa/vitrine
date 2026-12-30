@@ -1,7 +1,7 @@
 // The redesign's navbar: the glass tab bar (TabBar.x) over Spotify's own, composed from its own list
 // (Navbar.x, NavbarLayout.m), which the redesign keeps apart from the native look's: an ordered list of
 // entries, each a dictionary. An entry with a URI is a tab of the mod's own; one without names
-// one of Spotify's, by the label under its icon. No list at all is Spotify's order, all shown.
+// one of Spotify's, by its identity (Shared/Navigation/StockTabs.h). No list at all is Spotify's order, all shown.
 #import <UIKit/UIKit.h>
 
 #define SGRKeyNavbar @"spotifyglass.redesign.navbar"
@@ -25,10 +25,10 @@ extern NSString *const SGRNavbarIcon;    // NSString, an SPTEncoreIcon class met
                                          // on one of Spotify's tabs, the icon that replaces its glyph
 extern NSString *const SGRNavbarIconSet; // NSString, SGTabIconSetSymbols when the icon is an SF Symbol; none is Encore
 extern NSString *const SGRNavbarCustomTitle; // NSString, one of Spotify's tabs only: the name that replaces its label
-// The name under a tab: the custom one on one of Spotify's tabs that has one, else SGRNavbarTitle.
+// The name under a tab: SGRNavbarTitle, or on one of Spotify's tabs the custom one, else the one Spotify has now.
 NSString *SGRNavbarShownTitle(NSDictionary *entry);
-// The entry of the bar's list that carries the rename and icon of one of Spotify's tabs, found by the label it is
-// named after. Nil with the custom bar off, or when the list does not name the tab.
+// The entry of the bar's list that carries the rename and icon of one of Spotify's tabs, found by its
+// identity. Nil with the custom bar off, or when the list does not name the tab.
 NSDictionary *SGRNavbarStockEntry(NSString *ident);
 extern NSString *const SGRNavbarHidden;  // NSNumber
 NSArray<NSDictionary *> *SGRNavbarLayout(void);
@@ -40,7 +40,7 @@ NSArray<NSDictionary *> *SGRNavbarOwnedStock(void);
 // SGRNavbarLayout's. A tab of the mod's own here is independent of the bar's; one of Spotify's can stand in one
 // place only, so it leaves the bar's list while it is here.
 NSArray<NSDictionary *> *SGRNavbarSplit(void);
-// The split tabs the bar shows: the list, or below iOS 26 its last one alone (the capsule bar's one round button).
+// The split tabs the bar shows: the list, or its last one alone where the bar has room for one (SGRNavbarSplitsOne).
 NSArray<NSDictionary *> *SGRNavbarSplitShown(void);
 void SGRSetNavbarSplit(NSArray<NSDictionary *> *split);
 // The split tabs as they were stored before they had a list of their own (.split, the identities of entries of the
@@ -50,6 +50,9 @@ void SGRMigrateNavbarSplit(void);
 // Spotify's own tabs in Spotify's order, as Navbar.x last saw them on the bar.
 NSArray<NSString *> *SGRNavbarStock(void);
 void SGRSetNavbarStock(NSArray<NSString *> *stock);
+// The lists from when Spotify's tabs were named by their label moved over to their identities. Run before the bar is
+// first composed.
+void SGRMigrateNavbarNames(void);
 // What a tab of the mod's own opens: its URI as typed or pasted, share links made spotify: URIs, and
 // the URIs of presets that never opened (spotify:collection:playlists, up to 0.20) moved to the ones
 // that replaced them, so a tab saved back then works without being added again.
@@ -60,6 +63,37 @@ void SGRComposeTabBar(UIView *tabBar);
 void SGRLogTabBarRow(UIView *tabBar);
 // Lays the bar out again after the Navbar page changes something, so it does not wait for a touch.
 void SGRRefreshTabBar(void);
+// TabBarSystem.x: the bar Spotify 9.2.10 has on an iPhone Duo, UIKit's own. Whether it is the one in place, its tabs made
+// again from the lists, and the glyph Spotify gave the tab `ident` on it (nil without that bar).
+BOOL SGRSystemTabBarOn(void);
+// TabBarUIKit.x: that bar on any iPhone. Off unless set, read at launch. Available where Spotify has the container and iOS
+// is 27 or later, which its maker asks for.
+#define SGRKeySystemTabBar @"spotifyglass.redesign.tabbar.system"
+BOOL SGRSystemTabBarAvailable(void);
+// Whether this launch has it. UIKit then minimizes the bar and places the mini player: whether it stands in the bar's row, and
+// its place in `host`'s coordinates (CGRectNull while there is none).
+BOOL SGRUIKitTabBarOn(void);
+BOOL SGRUIKitTabBarMinimized(void);
+CGRect SGRUIKitAccessoryFrame(UIView *host);
+CGRect SGRUIKitMinimizedRow(UIView *host);   // SGRTabBarMinimizedRow's answer for UIKit's bar
+void SGRUIKitTabBarLaidOut(void);            // the container was laid out
+@class UITabBarController;   // harness/stock-tabs has no UIKit
+void SGRUIKitTabBarLoaded(UITabBarController *container);
+void SGRUIKitTabBarMinimizeChanged(void);   // Minimize on scroll was switched, or the first song came
+BOOL SGRPlayerHadSong(void);   // since launch: until then neither bar minimizes (TabBarMinimize.x)
+void SGRRefreshSystemTabBar(void);
+UIImage *SGRSystemTabGlyph(NSString *ident, BOOL active);
+// The Apple-style icon of one of Spotify's tabs, nil while those are off (TabBar.x).
+UIImage *SGRAppleTabGlyph(NSString *ident, BOOL active);
+// A tap on a tab of the mod's own on that bar (Navbar.x): its link, or back to its page while that is open.
+void SGRNavbarOpenEntry(NSDictionary *entry);
+// Whether the bar has room for one split tab only: the capsule bar and the system's.
+BOOL SGRNavbarSplitsOne(void);
+// The tabs the bar shows, as the shared pages list them (Shared/Navigation/BarTabs.h).
+NSArray<NSDictionary *> *SGRNavbarShownTabs(void);
+// After the app has turned: UIKit cut the tabs' names to the room they had while the bar grew out of its circle, and
+// measures one again only when it is set.
+void SGRTabBarTurned(void);
 
 // YES below iOS 26 when the redesign is on: the tab bar is then TabBarLegacy.x's capsule, drawn on a plain blur or on
 // legacy glass by the Legacy Liquid Glass switch, not TabBar.x's system bar. Decided once, at launch.
@@ -67,6 +101,8 @@ BOOL SGRLegacyTabBarOn(void);
 // On that bar the split tab joins the capsule while the bar is expanded when the bar has this many tabs or fewer
 // (the split one counted), and stands on its round button only while it is minimized.
 #define SGRLegacyFoldLimit 3
+#define SGRKeyNavbarKeepShortTabsSplit @"spotifyglass.redesign.navbar.keepShortTabsSplit"
+BOOL SGRLegacyGroupsShortTabs(NSUInteger count);
 #define SGRKeyBottomSearch @"spotifyglass.redesign.navbar.bottomSearch"
 #define SGRLegacySearchGap 8.0
 // TabBarLegacy.x's own minimized bar, the same three as below for the capsule bar: TabBar.x's functions hand over
@@ -76,6 +112,7 @@ BOOL SGRLegacyTabBarMinimized(void);
 BOOL SGRLegacyNowPlayingHeld(void);
 void SGRLegacyApplyTabBarMinimized(BOOL minimized, BOOL animated);
 CGRect SGRLegacyTabBarInlineSlot(UIView *host, CGFloat height);
+CGRect SGRLegacyTabBarMinimizedRow(UIView *host);
 CGRect SGRLegacyTabBarGlassRow(UIView *host);
 CGRect SGRLegacyTabBarExpandedGlassRow(UIView *host);
 BOOL SGRTabBarSearchMode(void);
@@ -128,8 +165,13 @@ BOOL SGRCreateMenuUp(UIView *view);
 BOOL SGRTabIsApart(UIView *item);
 // The tab of the mod's own whose page is on screen, which the glass bar shows selected; nil when none is.
 UIView *SGRNavbarLitTab(void);
+// A finger's tap on `source` given to Spotify's hidden bar, with the tap of Vibrations > Controls when it opens another
+// tab. `was` is what SGRNavbarLitTab said before the tap: Spotify counts a tab of the mod's own as the tab under it.
+void SGRNavbarPassTap(UIView *source, UIView *stockBar, UIView *was);
 // A tap on one of Spotify's tabs: no tab of the mod's own is lit any more.
 void SGRNavbarForgetTab(void);
+// Only the wait for the page of the last tap on a tab of the mod's own: a page already up keeps its tab.
+void SGRNavbarForgetTap(void);
 
 // The glass bar minimizes as a page scrolls down (TabBarMinimize.x): it shrinks to two of its tabs, the
 // now playing card coming down between them. On unless switched off; read as each scroll goes.
@@ -140,9 +182,13 @@ void SGRNavbarForgetTab(void);
 // Compresses the bar proportionally on downward scroll before reaching the minimize threshold (TabBarMinimize.x). Off unless set.
 #define SGRKeyNavbarScrollSquish @"spotifyglass.redesign.navbar.minimize.scrollSquish"
 // Keeps the iOS 26 glass bar minimized when opening/closing the full screen player (unless Reduce Motion is on), expanding only on
-// scroll or tab/circle transitions (TabBarMinimize.x). Off unless set.
+// scroll or tab/circle transitions (TabBarMinimize.x). On unless switched off.
 #define SGRKeyNavbarKeepMinimized @"spotifyglass.redesign.navbar.minimize.keepMinimized"
+// That setting, on the iOS 26 glass bar, without Reduce Motion and not at an iPad's width.
+BOOL SGRTabBarKeepsMinimized(void);
 BOOL SGRTabBarMinimized(void);
+// Called in the bar's own pass: a bar minimized in a narrow iPad window comes back when the window is widened.
+void SGRExpandInWideWindow(UIView *stockBar);
 // What the last SGRSetTabBarMinimized call asked for, updated immediately even when the animated layout is
 // deferred to the next run loop turn, so TabBarRoom.m treats a pending minimize as a minimized bar.
 BOOL SGRTabBarMinimizedTarget(void);
@@ -174,6 +220,12 @@ CGRect SGRTabBarInlineSlot(UIView *host, CGFloat height);
 // player stands as wide as its tab bar. CGRectNull out of a window or in a regular width, where Spotify's bar is not
 // the glass row.
 CGRect SGRTabBarGlassRow(UIView *host);
+// The same of the minimized bar: from its first circle to the trailing edge of its last, or of the now playing card where
+// that ends the row. Narrower than the expanded row with the compact buttons. CGRectNull while the bar is not minimized.
+CGRect SGRTabBarMinimizedRow(UIView *host);
+// The glass of the bar's tabs as it is in a regular width, where Spotify's bar is wider than it, in `host`'s coordinates:
+// the now playing card beside it grows up to there and stands level with it. CGRectNull out of a window and in a compact width.
+CGRect SGRTabBarGlassBeside(UIView *host);
 
 // A tab's glyph as the glass bar draws it, white, filled when `active` (TabBar.x), for the Tab bar page.
 UIImage *SGRNavbarGlyph(NSDictionary *entry, BOOL active);

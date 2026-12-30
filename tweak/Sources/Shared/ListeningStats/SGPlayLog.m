@@ -1,18 +1,18 @@
 #include <stdio.h>
 #include <time.h>
 #import "SGPlayLog.h"
+#import "SGOtherPlays.h"
 
 @implementation SGPlay
 @end
 
-@implementation SGStatEntry
-@end
-
-@implementation SGStats
-@end
-
 BOOL SGPlayCounts(double listened, double duration) {
     return listened * 1000 >= SGPlayMinimumMs || (duration > 0 && listened >= duration / 2);
+}
+
+double SGPlayHeard(double elapsed, double duration, double speed) {
+    double most = speed > 0 ? duration / speed : duration;
+    return most > 0 ? MIN(elapsed, most) : elapsed;
 }
 
 // On a row of the mod's own export: the recorder counted this play although it is under SGPlayMinimumMs.
@@ -22,17 +22,24 @@ static NSString *stringIn(id value) {
     return [value isKindOfClass:NSString.class] && [value length] ? value : nil;
 }
 
-// Both shapes are UTC. sscanf and timegm rather than NSDateFormatter: an extended export runs to 100k
-// rows and more, and the formatter costs microseconds a row.
+// Days from 1970 to the first of the month, `month` from 0 and past 11 for a later year.
+static int64_t daysTo(int64_t year, int64_t month) {
+    year += month / 12;
+    month %= 12;
+    // Counted in years that begin in March, so that a leap day is a year's last.
+    int64_t from = month < 2 ? year - 1 : year, era = (from >= 0 ? from : from - 399) / 400, of = from - era * 400;
+    return era * 146097 + of * 365 + of / 4 - of / 100 + (153 * ((month + 10) % 12) + 2) / 5 - 719468;
+}
+
+// Both shapes are UTC. sscanf and a sum rather than NSDateFormatter or timegm: an extended export runs to 100k
+// rows and more. The formatter costs microseconds a row, and timegm was half of reading a file.
 static int64_t timeIn(NSString *text, BOOL seconds) {
     struct tm tm = {0};
     const char *c = text.UTF8String;
     int n = seconds ? sscanf(c, "%d-%d-%dT%d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec)
                     : sscanf(c, "%d-%d-%d %d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min);
-    if (n < (seconds ? 6 : 5)) return 0;
-    tm.tm_year -= 1900;
-    tm.tm_mon -= 1;
-    return (int64_t)timegm(&tm);
+    if (n < (seconds ? 6 : 5) || tm.tm_mon < 1) return 0;
+    return ((daysTo(tm.tm_year, tm.tm_mon - 1) + tm.tm_mday - 1) * 24 + tm.tm_hour) * 3600 + tm.tm_min * 60 + tm.tm_sec;
 }
 
 // ponytail: the export has no track lengths, so an imported play counts from 30 s only; a full play of
@@ -64,6 +71,8 @@ static SGPlay *playFrom(NSDictionary *row) {
     play.title = title;
     play.artist = artist;
     play.album = album;
+    // Spotify says the platform of every extended row; the mod's export has none.
+    play.fromSpotify = !row[@"ts"] || row[@"platform"];
     return play;
 }
 
@@ -165,163 +174,448 @@ NSArray<NSData *> *SGJSONFilesInZip(NSData *zip) {
 
 #pragma mark - the log
 
-static NSString *field(NSString *text) {
+NSString *SGLogField(NSString *text) {
     if (!text) return @"";
     static NSCharacterSet *tabsAndLines;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ tabsAndLines = [NSCharacterSet characterSetWithCharactersInString:@"\t\r\n"]; });
+    if ([text rangeOfCharacterFromSet:tabsAndLines].location == NSNotFound) return text;
     NSArray *parts = [text componentsSeparatedByCharactersInSet:tabsAndLines];
     return [parts componentsJoinedByString:@" "];
 }
 
-static NSString *lineOf(SGPlay *play) {
-    return [NSString stringWithFormat:@"%lld\t%lld\t%@\t%@\t%@\t%@\n", play.end, play.ms, field(play.uri), field(play.title),
-            field(play.artist), field(play.album)];
+static void appendLine(NSMutableString *lines, SGPlay *play) {
+    char numbers[48];
+    snprintf(numbers, sizeof numbers, "%lld\t%lld", play.end, play.ms);
+    [lines appendString:@(numbers)];
+    for (NSString *field in @[play.uri ?: @"", play.title ?: @"", play.artist ?: @"", play.album ?: @""]) {
+        [lines appendString:@"\t"];
+        [lines appendString:SGLogField(field)];
+    }
+    [lines appendString:play.fromSpotify ? @"\tspotify\n" : @"\n"];
 }
 
-static NSString *keyOf(SGPlay *play) {
-    return [NSString stringWithFormat:@"%@\x1f%@", play.title.lowercaseString, play.artist.lowercaseString];
+#pragma mark - which plays are the same
+
+// A play as the pairing below reads it.
+typedef struct {
+    int64_t end, ms;
+    BOOL minute;   // the basic export's: its end is cut to the minute, and it has no URI
+    BOOL spotify;
+    BOOL paired;
+    NSUInteger index;
+    __unsafe_unretained SGPlay *play;
+} Candidate;
+
+// How far apart two sources put the time listened to one play, at most: plays recorded before
+// 2026-12-24 count the time that Spotify buffered as well.
+static const int64_t kSameListen = 10000;
+
+// Two songs that only share a title: other URIs, and artists of whom neither names the other. A song's single and album have
+// other URIs as well, and the recorder adds the guests to the artist Spotify's export names. The basic export has no URI, and
+// names a compilation's artist where the recorder has the song's, so there the times listened to must differ as well.
+static BOOL otherSongs(const Candidate *a, const Candidate *b) {
+    SGPlay *x = a->play, *y = b->play;
+    if (x.uri.length && y.uri.length ? [x.uri isEqualToString:y.uri] : llabs(x.ms - y.ms) <= kSameListen) return NO;
+    return ![x.artist localizedCaseInsensitiveContainsString:y.artist] && ![y.artist localizedCaseInsensitiveContainsString:x.artist];
+}
+
+static const int64_t kReach = 90;
+
+static int64_t minuteOf(int64_t end) { return end - end % 60; }
+
+static int byEnd(const void *a, const void *b) {
+    const Candidate *x = a, *y = b;
+    if (x->end != y->end) return x->end < y->end ? -1 : 1;
+    return x->ms < y->ms ? -1 : x->ms > y->ms;
+}
+
+static int byMinute(const void *a, const void *b) {
+    const Candidate *x = a, *y = b;
+    int64_t m = minuteOf(x->end), n = minuteOf(y->end);
+    if (m != n) return m < n ? -1 : 1;
+    return x->ms < y->ms ? -1 : x->ms > y->ms;
+}
+
+// Pairs the plays that `order` calls equal, one with one; `shapes`: only a play cut to its minute with one that is not.
+static void pairEqual(Candidate *have, size_t n, Candidate *in, size_t m, int (*order)(const void *, const void *), BOOL shapes) {
+    qsort(have, n, sizeof *have, order);
+    qsort(in, m, sizeof *in, order);
+    for (size_t i = 0, from = 0; i < m; i++) {
+        if (in[i].paired) continue;
+        while (from < n && order(&have[from], &in[i]) < 0) from++;
+        for (size_t k = from; k < n && order(&have[k], &in[i]) == 0; k++) {
+            if (have[k].paired || (shapes && have[k].minute == in[i].minute) || otherSongs(&have[k], &in[i])) continue;
+            have[k].paired = in[i].paired = YES;
+            break;
+        }
+    }
+}
+
+// Moves the plays not paired yet to the front, by their ends, and counts them.
+static size_t unpairedFirst(Candidate *all, size_t count) {
+    size_t left = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (all[i].paired) continue;
+        Candidate other = all[left];
+        all[left++] = all[i];
+        all[i] = other;
+    }
+    qsort(all, left, sizeof *all, byEnd);
+    return left;
+}
+
+// Pairs plays by their ends alone, in the order they were heard: as many pairs as there can be, so nothing counts twice,
+// and of those the closest. Two of one shape of Spotify's are never the same play here: theirs would have been equal.
+// Asked of plays each within kReach of the one before, so the table is a few plays wide.
+static void pairNear(Candidate *have, size_t n, Candidate *in, size_t m) {
+    if (!n || !m) return;
+    size_t width = m + 1;
+    int64_t *best = calloc((n + 1) * width, sizeof *best);
+    // A pair is worth more than any distance can cost.
+    int64_t (^worth)(size_t, size_t) = ^int64_t(size_t i, size_t j) {
+        int64_t apart = llabs(have[i].end - in[j].end);
+        if (apart > kReach || (have[i].spotify && in[j].spotify && have[i].minute == in[j].minute) || otherSongs(&have[i], &in[j])) return -1;
+        // Anywhere in the minute the basic export names is no distance.
+        if (have[i].minute != in[j].minute && minuteOf(have[i].end) == minuteOf(in[j].end)) apart = 0;
+        return (1ll << 32) - apart;
+    };
+    for (size_t i = n; i-- > 0;) {
+        for (size_t j = m; j-- > 0;) {
+            int64_t value = worth(i, j), skip = MAX(best[(i + 1) * width + j], best[i * width + j + 1]);
+            best[i * width + j] = value < 0 ? skip : MAX(skip, value + best[(i + 1) * width + j + 1]);
+        }
+    }
+    for (size_t i = 0, j = 0; i < n && j < m;) {
+        int64_t value = worth(i, j), now = best[i * width + j];
+        if (value >= 0 && now == value + best[(i + 1) * width + j + 1]) {
+            have[i++].paired = YES;
+            in[j++].paired = YES;
+        } else if (now == best[(i + 1) * width + j]) i++;
+        else j++;
+    }
+    free(best);
+}
+
+// Marks the plays of `in` that `have` holds, all of one song.
+static void pairPlays(Candidate *have, size_t n, Candidate *in, size_t m) {
+    pairEqual(have, n, in, m, byEnd, NO);
+    pairEqual(have, n, in, m, byMinute, YES);
+    size_t left = unpairedFirst(have, n), asked = unpairedFirst(in, m);
+    // A stretch at a time: the plays with no more than kReach from one to the next.
+    for (size_t i = 0, j = 0; i < left && j < asked;) {
+        size_t a = i, b = j;
+        int64_t last = MIN(have[i].end, in[j].end);
+        for (;;) {
+            if (a < left && have[a].end - last <= kReach && (b == asked || have[a].end <= in[b].end)) last = have[a++].end;
+            else if (b < asked && in[b].end - last <= kReach) last = in[b++].end;
+            else break;
+        }
+        pairNear(have + i, a - i, in + j, b - j);
+        i = a;
+        j = b;
+    }
+}
+
+static Candidate *candidatesOf(NSArray<SGPlay *> *plays) {
+    Candidate *all = malloc(MAX(plays.count, 1) * sizeof *all);
+    NSUInteger i = 0;
+    for (SGPlay *play in plays) {
+        // The basic export alone gives no URI, so its plays are known in a log from before the mark too.
+        BOOL minute = !play.uri.length && play.end % 60 == 0;
+        all[i] = (Candidate){play.end, play.ms, minute, minute || play.fromSpotify, NO, i, play};
+        i++;
+    }
+    return all;
+}
+
+// Which song a play is of, for the pairing: its title, as the basic export has no URI and both name the album's artist where
+// the recorder has the track's; titles that came with one URI are one. otherSongs keeps two songs of one title apart where it can.
+@interface SGPlaySongs : NSObject
+- (void)learn:(SGPlay *)play;
+- (NSString *)songOf:(SGPlay *)play;
+@end
+
+@implementation SGPlaySongs {
+    NSMutableDictionary<NSString *, NSString *> *_nameOfURI, *_same;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _nameOfURI = [NSMutableDictionary dictionary];
+        _same = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (NSString *)rootOf:(NSString *)name {
+    for (NSString *next; (next = _same[name]);) name = next;
+    return name;
+}
+
+- (void)learn:(SGPlay *)play {
+    if (!play.uri.length) return;
+    NSString *name = [self rootOf:play.title.lowercaseString], *known = _nameOfURI[play.uri];
+    if (!known) {
+        _nameOfURI[play.uri] = name;
+        return;
+    }
+    known = [self rootOf:known];
+    if (![known isEqualToString:name]) _same[name] = known;
+}
+
+- (NSString *)songOf:(SGPlay *)play { return [self rootOf:play.title.lowercaseString]; }
+@end
+
+// A play as a row of an export: equal to another with the same end, time listened to, title and artist, in any case. The names are
+// read only for two that share the numbers.
+@interface SGPlayRow : NSObject
+@end
+
+@implementation SGPlayRow {
+    SGPlay *_play;
+}
++ (instancetype)of:(SGPlay *)play {
+    SGPlayRow *row = [self new];
+    row->_play = play;
+    return row;
+}
+- (NSUInteger)hash { return (NSUInteger)(_play.end * 1000003 + _play.ms); }
+- (BOOL)isEqual:(SGPlayRow *)other {
+    SGPlay *a = _play, *b = other->_play;
+    return a == b || (a.end == b.end && a.ms == b.ms && [a.title.lowercaseString isEqualToString:b.title.lowercaseString]
+        && [a.artist.lowercaseString isEqualToString:b.artist.lowercaseString]);
+}
+@end
+
+// The rows of files of one shape, each play once: exports can overlap, and a play in two of them is the same row. Two equal
+// rows of one file are two plays when their end is a whole minute, as a short song's are, and one written twice when not.
+static NSArray<SGPlay *> *playsOnce(NSArray<NSArray<SGPlay *> *> *files) {
+    NSMutableArray<SGPlay *> *plays = [NSMutableArray array];
+    NSCountedSet<SGPlayRow *> *kept = [NSCountedSet set];
+    for (NSArray<SGPlay *> *file in files) {
+        NSCountedSet<SGPlayRow *> *here = [NSCountedSet set];
+        for (SGPlay *play in file) {
+            SGPlayRow *row = [SGPlayRow of:play];
+            if (play.uri.length && [here containsObject:row]) continue;
+            [here addObject:row];
+            if ([here countForObject:row] <= [kept countForObject:row]) continue;
+            [kept addObject:row];
+            [plays addObject:play];
+        }
+    }
+    return plays;
+}
+
+// The number that is all of the field, -1 when it is none, as with a broken byte in it.
+static int64_t numberIn(const char *at, const char *end) {
+    int64_t number = 0;
+    for (; at < end; at++) {
+        if (*at < '0' || *at > '9') return -1;
+        number = number * 10 + (*at - '0');
+    }
+    return number;
+}
+
+static NSMutableArray<SGPlay *> *playsAt(NSString *path) {
+    NSMutableArray<SGPlay *> *plays = [NSMutableArray array];
+    // Line by line: an append cut short inside a letter spoils its own line, not the whole file.
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    const char *at = data.bytes, *end = at + data.length;
+    while (at < end) {
+        const char *stop = memchr(at, '\n', end - at) ?: end;
+        // End, time listened to, URI, title, artist and album, and what comes after them.
+        const char *from[7], *to[7];
+        int fields = 0;
+        for (const char *next = at; next && fields < 7;) {
+            const char *tab = fields < 6 ? memchr(next, '\t', stop - next) : NULL;
+            from[fields] = next;
+            to[fields++] = tab ?: stop;
+            next = tab ? tab + 1 : NULL;
+        }
+        at = stop + 1;
+        if (fields < 6) continue;
+        int64_t ended = numberIn(from[0], to[0]), listened = numberIn(from[1], to[1]);
+        if (ended <= 0 || listened < 0) continue;
+        NSString *text[7] = {nil};
+        BOOL whole = YES;
+        for (int i = 2; i < fields; i++) whole = whole && (text[i] = [[NSString alloc] initWithBytes:from[i] length:to[i] - from[i] encoding:NSUTF8StringEncoding]);
+        if (!whole) continue;
+        SGPlay *play = [SGPlay new];
+        play.end = ended;
+        play.ms = listened;
+        play.uri = text[2];
+        play.title = text[3];
+        play.artist = text[4];
+        play.album = text[5];
+        play.fromSpotify = fields > 6;
+        [plays addObject:play];
+    }
+    return plays;
+}
+
+void SGAppendText(NSString *text, NSString *path) {
+    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    FILE *file = fopen(path.fileSystemRepresentation, "a+");
+    if (!file) return;
+    // After an append cut short, the first new play must not land on its line.
+    BOOL cut = !fseek(file, -1, SEEK_END) && fgetc(file) != '\n';
+    fseek(file, 0, SEEK_END);
+    if (cut) fputc('\n', file);
+    fputs(text.UTF8String, file);
+    fclose(file);
 }
 
 @implementation SGPlayLog {
     NSString *_path;
-    NSMutableArray<SGPlay *> *_plays;
-    dispatch_queue_t _writeQueue;
+    NSMutableArray<SGPlay *> *_plays;   // _queue's alone, nil until withPlays or merge needs them
+    NSArray<SGPlay *> *_extra;   // _queue's alone: what others adds to _plays, nil until asked for
+    dispatch_queue_t _queue;
 }
 
 - (instancetype)initWithPath:(NSString *)path {
     if ((self = [super init])) {
         _path = [path copy];
-        _writeQueue = dispatch_queue_create("vitrine.listeningstats.log",
-                                            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        // The page waits on it.
+        _queue = dispatch_queue_create("vitrine.listeningstats.log",
+                                       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     }
     return self;
 }
 
-- (NSArray<SGPlay *> *)plays {
-    if (_plays) return _plays;
-    dispatch_sync(_writeQueue, ^{});
-    _plays = [NSMutableArray array];
-    NSString *text = [NSString stringWithContentsOfFile:_path encoding:NSUTF8StringEncoding error:nil];
-    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
-        NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
-        if (f.count < 6) continue;
-        SGPlay *play = [SGPlay new];
-        play.end = f[0].longLongValue;
-        play.ms = f[1].longLongValue;
-        play.uri = f[2];
-        play.title = f[3];
-        play.artist = f[4];
-        play.album = f[5];
-        [_plays addObject:play];
-    }
+// On _queue.
+- (NSMutableArray<SGPlay *> *)keptPlays {
+    if (!_plays) _plays = playsAt(_path);
     return _plays;
 }
 
-- (void)appendText:(NSString *)text {
-    if (!text.length) return;
-    NSString *path = _path;
-    dispatch_async(_writeQueue, ^{
-        [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-        FILE *file = fopen(path.fileSystemRepresentation, "a");
-        if (!file) return;
-        fputs(text.UTF8String, file);
-        fclose(file);
+- (void)withPlays:(void (^)(NSArray<SGPlay *> *plays))use {
+    SGOtherPlays *others = _countsOthers && _countsOthers() ? _others : nil;
+    dispatch_async(_queue, ^{
+        NSArray<SGPlay *> *plays = [self keptPlays];
+        if (others && !self->_extra) self->_extra = [others playsBeside:plays];
+        use(others && self->_extra.count ? [plays arrayByAddingObjectsFromArray:self->_extra] : plays);
+    });
+}
+
+- (void)read:(void (^)(NSArray<SGPlay *> *plays))done {
+    dispatch_async(_queue, ^{
+        NSArray<SGPlay *> *plays = self->_plays ? [self->_plays copy] : playsAt(self->_path);
+        dispatch_async(dispatch_get_main_queue(), ^{ done(plays); });
     });
 }
 
 - (void)flush {
-    dispatch_sync(_writeQueue, ^{});
+    dispatch_sync(_queue, ^{});
 }
 
-// Not loaded for it: a play ending should not read the whole log on the main thread.
+NSNotificationName const SGPlayLogChanged = @"SGPlayLogChanged";
+
+// Told in the next turn of main, when the change is on the queue and a read asked for then comes after it.
+- (void)change {
+    _changes++;
+    dispatch_async(dispatch_get_main_queue(), ^{ [NSNotificationCenter.defaultCenter postNotificationName:SGPlayLogChanged object:self]; });
+}
+
+// Not loaded for it: a play ending should not read the whole log.
 - (void)record:(SGPlay *)play {
-    [_plays addObject:play];
-    [self appendText:lineOf(play)];
+    [self change];
+    dispatch_async(_queue, ^{
+        [self->_plays addObject:play];
+        self->_extra = nil;
+        NSMutableString *line = [NSMutableString string];
+        appendLine(line, play);
+        SGAppendText(line, self->_path);
+    });
 }
 
-- (NSUInteger)merge:(NSArray<SGPlay *> *)incoming {
-    NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *ends = [NSMutableDictionary dictionary];
-    for (SGPlay *play in self.plays) {
-        NSString *key = keyOf(play);
-        if (!ends[key]) ends[key] = [NSMutableArray array];
-        [ends[key] addObject:@(play.end)];
+- (void)merge:(NSArray<NSArray<SGPlay *> *> *)files then:(void (^)(NSUInteger added))done {
+    [self change];
+    dispatch_async(_queue, ^{
+        NSUInteger added = [self mergeNow:files];
+        self->_extra = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ done(added); });
+    });
+}
+
+// On _queue.
+- (NSUInteger)mergeNow:(NSArray<NSArray<SGPlay *> *> *)files {
+    NSMutableArray<SGPlay *> *plays = [self keptPlays];
+    // Within a batch every play is another one, so each is asked of the log on its own: the mod's own exports, then Spotify's
+    // extended files together, which say more of a play, then the basic ones.
+    NSMutableArray<NSArray<SGPlay *> *> *batches = [NSMutableArray array], *extended = [NSMutableArray array], *basic = [NSMutableArray array];
+    SGPlaySongs *songs = [SGPlaySongs new];
+    for (SGPlay *play in plays) [songs learn:play];
+    for (NSArray<SGPlay *> *file in files) {
+        SGPlay *first = file.firstObject;
+        if (!first) continue;
+        if (!first.fromSpotify) [batches addObject:playsOnce(@[file])];
+        else [first.uri.length ? extended : basic addObject:file];
+        for (SGPlay *play in file) [songs learn:play];
     }
-    NSMutableArray<SGPlay *> *added = [NSMutableArray array];
-    for (SGPlay *play in incoming) {
-        NSString *key = keyOf(play);
-        BOOL have = NO;
-        for (NSNumber *end in ends[key]) {
-            if (llabs(end.longLongValue - play.end) <= 90) { have = YES; break; }
+    [batches addObject:playsOnce(extended)];
+    [batches addObject:playsOnce(basic)];
+
+    NSMutableDictionary<NSString *, NSMutableArray<SGPlay *> *> *had = [NSMutableDictionary dictionary];
+    void (^file)(NSMutableDictionary *, SGPlay *) = ^(NSMutableDictionary *into, SGPlay *play) {
+        NSString *song = [songs songOf:play];
+        if (!into[song]) into[song] = [NSMutableArray array];
+        [into[song] addObject:play];
+    };
+    for (SGPlay *play in plays) file(had, play);
+
+    NSUInteger before = plays.count;
+    for (NSArray<SGPlay *> *batch in batches) {
+        NSMutableDictionary<NSString *, NSMutableArray<SGPlay *> *> *asked = [NSMutableDictionary dictionary];
+        for (SGPlay *play in batch) file(asked, play);
+        NSMutableSet<SGPlay *> *known = [NSMutableSet set];
+        for (NSString *song in asked) {
+            if (!had[song]) continue;
+            Candidate *have = candidatesOf(had[song]), *in = candidatesOf(asked[song]);
+            pairPlays(have, had[song].count, in, asked[song].count);
+            for (NSUInteger i = 0; i < asked[song].count; i++) if (in[i].paired) [known addObject:asked[song][in[i].index]];
+            free(have);
+            free(in);
         }
-        if (have) continue;
-        if (!ends[key]) ends[key] = [NSMutableArray array];
-        [ends[key] addObject:@(play.end)];
-        [added addObject:play];
+        for (SGPlay *play in batch) {
+            if ([known containsObject:play]) continue;
+            [plays addObject:play];
+            file(had, play);
+        }
     }
-    [_plays addObjectsFromArray:added];
-    if (added.count) {
-        NSMutableString *text = [NSMutableString string];
-        for (SGPlay *play in added) [text appendString:lineOf(play)];
-        [self appendText:text];
-    }
-    return added.count;
+    NSMutableString *text = [NSMutableString string];
+    for (NSUInteger i = before; i < plays.count; i++) appendLine(text, plays[i]);
+    if (text.length) SGAppendText(text, _path);
+    return plays.count - before;
 }
 
 - (void)erase {
-    NSString *path = _path;
-    dispatch_async(_writeQueue, ^{
-        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    [self change];
+    dispatch_async(_queue, ^{
+        [NSFileManager.defaultManager removeItemAtPath:self->_path error:nil];
+        self->_plays = [NSMutableArray array];
+        self->_extra = nil;
+        [self->_others eraseAt:(int64_t)time(NULL)];
     });
-    _plays = [NSMutableArray array];
 }
 
 - (void)forget {
-    _plays = nil;
+    dispatch_async(_queue, ^{
+        self->_plays = nil;
+        self->_extra = nil;
+        [self->_others forget];
+    });
+}
+
+- (void)withOthers:(BOOL (^)(SGOtherPlays *others))use then:(void (^)(BOOL changed))done {
+    dispatch_async(_queue, ^{
+        BOOL changed = use(self->_others);
+        if (changed) self->_extra = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (changed) [self change];
+            if (done) done(changed);
+        });
+    });
 }
 
 @end
-
-#pragma mark - stats
-
-static NSArray<SGStatEntry *> *topOf(NSDictionary<NSString *, SGStatEntry *> *entries, NSUInteger top) {
-    NSArray<SGStatEntry *> *sorted = [entries.allValues sortedArrayUsingComparator:^NSComparisonResult(SGStatEntry *a, SGStatEntry *b) {
-        if (a.plays != b.plays) return a.plays > b.plays ? NSOrderedAscending : NSOrderedDescending;
-        if (a.ms != b.ms) return a.ms > b.ms ? NSOrderedAscending : NSOrderedDescending;
-        return [a.name localizedCaseInsensitiveCompare:b.name];
-    }];
-    return [sorted subarrayWithRange:NSMakeRange(0, MIN(top, sorted.count))];
-}
-
-static void count(NSMutableDictionary<NSString *, SGStatEntry *> *entries, NSString *key, NSString *name, NSString *detail, SGPlay *play) {
-    SGStatEntry *entry = entries[key];
-    if (!entry) {
-        entry = [SGStatEntry new];
-        entry.name = name;
-        entry.detail = detail;
-        entries[key] = entry;
-    }
-    entry.plays++;
-    entry.ms += play.ms;
-}
-
-// Tracks go by title and artist rather than URI: the basic export has no URIs, and a track's URI can
-// differ between its single and its album.
-SGStats *SGStatsSince(NSArray<SGPlay *> *plays, int64_t since, NSUInteger top) {
-    NSMutableDictionary<NSString *, SGStatEntry *> *tracks = [NSMutableDictionary dictionary], *artists = [NSMutableDictionary dictionary],
-                                                   *albums = [NSMutableDictionary dictionary];
-    SGStats *stats = [SGStats new];
-    for (SGPlay *play in plays) {
-        if (play.end < since) continue;
-        stats.plays++;
-        stats.ms += play.ms;
-        NSString *artist = play.artist.lowercaseString;
-        count(tracks, keyOf(play), play.title, play.artist, play);
-        count(artists, artist, play.artist, nil, play);
-        if (play.album.length) count(albums, [NSString stringWithFormat:@"%@\x1f%@", play.album.lowercaseString, artist], play.album, play.artist, play);
-    }
-    stats.tracks = topOf(tracks, top);
-    stats.artists = topOf(artists, top);
-    stats.albums = topOf(albums, top);
-    return stats;
-}

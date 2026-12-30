@@ -11,6 +11,7 @@
 //                                  redesign: taken off, the card had nothing to say
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
+#import "Redesigned/Kit/SGRRestingCovers.h"
 #import "Home.h"
 
 // Below this a card's picture is a glyph or a placeholder, not a cover.
@@ -71,6 +72,7 @@ static void style(UIView *button) {
         settle(button);
         SGRHomeUnstyleTile(button);
         if (!SGRHomeStyleLargeCard(button)) roundCover(button);
+        SGRHomeNoteMovingCard(button, NO);
         return;
     }
     static Class dj;
@@ -89,6 +91,11 @@ static void style(UIView *button) {
     CFTimeInterval began = SGRHomeProbeBegin();
     style((UIView *)self);
     SGRHomeProbeEnd(SGRHomeProbeCards, began);
+}
+- (void)didMoveToWindow {
+    %orig;
+    UIView *button = (UIView *)self;
+    if (button.window && SGFlag(SGRKeyRestingCovers, NO) && [button.accessibilityIdentifier isEqualToString:@"Components.UI.HomeCard"]) SGRHomeNoteMovingCard(button, YES);
 }
 %end
 

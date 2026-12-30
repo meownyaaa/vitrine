@@ -4,9 +4,18 @@ void SGForEachView(UIView *view, void (^fn)(UIView *));
 // The first view under `view` (itself included) that `match` accepts, depth first as SGForEachView walks; the walk
 // stops there. For a search, use this rather than SGForEachView, which visits the whole subtree.
 UIView *SGFirstView(UIView *view, BOOL (^match)(UIView *view));
+// Keeps `views`, all in `parent`, in front of what else is in it, the last one frontmost. Nothing is moved while they are,
+// so a layout pass can ask for it each time.
+void SGKeepInFront(UIView *parent, NSArray<UIView *> *views);
 // The view `make` builds, made once and kept on `host` under `key`. Not added to the hierarchy.
 UIView *SGLazyChild(UIView *host, const void *key, UIView *(^make)(void));
 CGRect SGFrameIn(UIView *view, UIView *target);
+// A frame laid out left to right in `host`, where it belongs: the same, or mirrored where `host` reads right to left.
+static inline CGRect SGMirrored(UIView *host, CGRect frame) {
+    if (host.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft)
+        frame.origin.x = host.bounds.size.width - CGRectGetMaxX(frame);
+    return frame;
+}
 // Whether `view` sits under `root`, stopping at a visual effect view on the way up.
 BOOL SGIsInside(UIView *view, UIView *root);
 // Whether no view from `view` up to (not including) `root` is hidden.
@@ -52,3 +61,7 @@ BOOL SGIsFaintWhite(CGColorRef color);
 BOOL SGIsBaseSurface(CGColorRef color);
 // A painted, card-sized view: the now playing bar's card, for one.
 BOOL SGLooksLikeCard(UIView *view, CGColorRef color);
+
+// Where an iPhone Duo's fold runs down `view`, with the clearance the system asks for; zero where none does, as with the
+// device upright. A flat fold is told too, so nothing moves as it bends.
+CGRect SGFoldIn(UIView *view);

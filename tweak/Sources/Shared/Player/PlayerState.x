@@ -1,5 +1,6 @@
 #import "Core/SGCore.h"
 #import "PlayerState.h"
+#import "PlayerVoice.h"
 
 NSString *SGURIString(id uri) {
     if ([uri isKindOfClass:NSString.class]) return uri;
@@ -28,6 +29,10 @@ void SGSetPlayerStateLens(SPTPlayerState *(*lens)(SPTPlayerState *state)) {
 // The platform's observer, the player it was told by and the last state, for SGRetellPlayerState.
 static __weak id sg_platform, sg_platformPlayer;
 static SPTPlayerState *sg_platformState;
+
+id<SGNowPlayingPlayer> SGNowPlayingPlayer(void) {
+    return sg_platform;
+}
 
 void SGRetellPlayerState(void) {
     id platform = sg_platform, player = sg_platformPlayer;
@@ -61,13 +66,17 @@ static void publish(SPTPlayerState *state) {
     BOOL paused = state.isPaused, playing = state.isPlaying;
     BOOL loading = [state respondsToSelector:@selector(isLoading)] && state.isLoading;
     BOOL shuffling = [options respondsToSelector:@selector(shufflingContext)] && options.shufflingContext;
-    int bits = paused | playing << 1 | loading << 2 | shuffling << 3;
+    int bits = paused | playing << 1 | loading << 2 | shuffling << 3 | SGPlayerVoice() << 4;
     if (sg_stateSeen && bits == sg_stateBits && sameURI(track, sg_stateTrack) && sameURI(context, sg_stateContext)) return;
     sg_stateSeen = YES;
     sg_stateTrack = track;
     sg_stateContext = context;
     sg_stateBits = bits;
     for (id<SGPlayerStateObserver> observer in sg_stateObservers.allObjects) [observer playerStateDidChange:state];
+}
+
+void SGReportPlayerStateAgain(void) {
+    if (sg_playerState) publish(sg_playerState);
 }
 
 static void report(id state, BOOL platform) {
@@ -99,13 +108,13 @@ id SGPlayer(void) {
 
 %hook _TtC23NowPlaying_PlatformImpl28StatefulPlayerImplementation
 - (void)player:(id)player stateDidChange:(id)state {
-    if (sg_lens && NSThread.isMainThread && [state isKindOfClass:objc_getClass("SPTPlayerState")]) {
+    if (NSThread.isMainThread && [state isKindOfClass:objc_getClass("SPTPlayerState")]) {
         sg_platform = self;
         sg_platformPlayer = player;
         sg_platformState = state;
     }
     id shown = sg_lens && [state isKindOfClass:objc_getClass("SPTPlayerState")] ? sg_lens(state) : state;
-    %orig(player, shown ?: state);
+    %orig(player, SGPlayerVoiceShown(shown ?: state));
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         SGLog(@"player state: from %@, a %@, on the main thread %d", [player class], [state class], NSThread.isMainThread);

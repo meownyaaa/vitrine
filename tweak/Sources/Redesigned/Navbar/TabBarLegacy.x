@@ -27,11 +27,14 @@
 #import "Redesigned/Home/Home.h"
 #import "Redesigned/NowPlayingBar/NowPlayingBar.h"
 #import "Settings/SGPage.h"
+#import "Shared/Gestures/TapActions.h"
+#import "Shared/Navigation/BarTabs.h"
+#import "Shared/Navigation/StartPage.h"
 #import "Shared/Navigation/TabItems.h"
 #import "Headers/SPTEncoreIconView.h"
 #import <objc/message.h>
 
-static char kBarKey, kHostKey, kNavGlassKey, kNavTintKey, kSelPillKey, kRetriesKey, kGlyphOverlayKey, kOutlineLiveKey, kFilledLiveKey, kCreateDiscKey, kGlyphsTakenKey;
+static char kBarKey, kHostKey, kNavGlassKey, kNavTintKey, kSelPillKey, kRetriesKey, kGlyphOverlayKey, kOutlineLiveKey, kFilledLiveKey, kCreateDiscKey, kGlyphsTakenKey, kLearnedFromKey;
 static char kCirclePaneKey, kCircleFilmKey, kLeadKey, kTrailKey, kTabColorKey, kTemplateKey;
 static char kCreateTargetKey, kCreateGenerationKey;
 static char kAccentCopyKey, kAccentIconKey, kAccentNameKey, kAccentCreateDiscKey, kAccentDiscImageKey, kBottomFadeKey;
@@ -50,13 +53,14 @@ static const CGFloat kNavCircleSide = 48;   // fallback size for an apart circle
 static const CGFloat kBottomSearchSide = 48, kBottomSearchMargin = 20;
 static const CGFloat kNavCompactCircleSide = 62; // native compact platter: 54pt rest / 70pt pressed
 
+static __weak UIView *sg_stockBar;
+
 static inline BOOL SGRIsMinimizedCircleCompact(void) {
-    return SGHidden(SGRKeyNavbarCompact) || SGHidden(SGRKeyBarCompact);
+    return SGHidden(SGRKeyNavbarCompact) || SGRIsBarCompact(sg_stockBar.window);
 }
 static const CGFloat kNavItemWidth = 90;    // fixed, so the capsule hugs its items instead of stretching them
 static const CGFloat kSelPillInset = 4;     // a slightly taller bubble with more tab title headroom
 static const CGFloat kLensOverhang = 4;     // the held bubble stands a little taller above and below the capsule
-static __weak UIView *sg_stockBar;
 static NSUInteger sg_searchTabCount;
 // See "compact". The circles' frames in the host's coordinates, the trailing one empty when no tab is set apart.
 static BOOL sg_minimized, sg_searchMode;
@@ -166,6 +170,7 @@ static void updateBottomFade(UIView *stockBar) {
 @interface SGRLegacyTabDragRecognizer : UIGestureRecognizer
 @property (nonatomic) CGPoint currentLocation;
 @property (nonatomic) BOOL moved;
+@property (nonatomic, weak) UITouch *finger;
 @end
 
 @implementation SGRLegacyTabDragRecognizer
@@ -184,29 +189,40 @@ static void updateBottomFade(UIView *stockBar) {
 - (void)reset {
     [super reset];
     self.moved = NO;
+    self.finger = nil;
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
-    self.currentLocation = [touches.anyObject locationInView:self.view];
+    // The first finger leads until it lifts. UIKit takes a later one from the tab's own button only as the state is set.
+    if (self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged) {
+        self.state = UIGestureRecognizerStateChanged;
+        return;
+    }
+    if (self.state != UIGestureRecognizerStatePossible) return;
+    self.finger = touches.anyObject;
+    self.currentLocation = [self.finger locationInView:self.view];
     self.state = UIGestureRecognizerStateBegan;
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesMoved:touches withEvent:event];
-    self.currentLocation = [touches.anyObject locationInView:self.view];
+    if (!self.finger || ![touches containsObject:self.finger]) return;
+    self.currentLocation = [self.finger locationInView:self.view];
     self.moved = YES;
     self.state = UIGestureRecognizerStateChanged;
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesEnded:touches withEvent:event];
-    self.currentLocation = [touches.anyObject locationInView:self.view];
+    if (!self.finger || ![touches containsObject:self.finger]) return;
+    self.currentLocation = [self.finger locationInView:self.view];
     self.state = UIGestureRecognizerStateEnded;
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesCancelled:touches withEvent:event];
+    if (!self.finger || ![touches containsObject:self.finger]) return;
     self.state = UIGestureRecognizerStateCancelled;
 }
 
@@ -234,6 +250,7 @@ static void updateBottomFade(UIView *stockBar) {
 // leading circle falls back to while that item is the open one.
 @property (nonatomic) BOOL folded;
 @property (nonatomic) BOOL pinnedSearch;
+@property (nonatomic) CGFloat rowWidth;   // the capsule and the button beside it, expanded
 @property (nonatomic, weak) UIView *searchSource, *lastNonSearchSource;
 @property (nonatomic) BOOL compactApplied, searchApplied;
 @property (nonatomic) BOOL rebuildingItems;
@@ -248,9 +265,10 @@ static void updateBottomFade(UIView *stockBar) {
 @property (nonatomic) BOOL holding;
 // Extra counter-scale for glyphs seen through the 0.92x lifted lens.
 @property (nonatomic) BOOL heldGlyphCounterScale;
-// The last tab actually navigated to. Never Create, which opens a menu and no page, so the selection can
-// always go back to this.
+// The capsule's tab that was open last. Never Create, which opens a menu and no page.
 @property (nonatomic, weak) UITabBarItem *lastRealItem;
+// Until then the pill stays where a finger or a tap put it. After that every pass puts it on the open tab (lightOpenTab).
+@property (nonatomic) CFTimeInterval handUntil;
 // The tab selected when the touch began: a release on it is a tap (or a there-and-back drag) and bumps the icon
 // instead of moving the pill.
 @property (nonatomic, weak) UITabBarItem *gestureStartItem;
@@ -262,10 +280,12 @@ static void updateBottomFade(UIView *stockBar) {
 @property (nonatomic) NSUInteger createEpoch;
 @end
 
+// Spotify repaints its labels a moment after another tab opened.
+static const CFTimeInterval kLabelRepaint = 0.25;
+
 static void syncBar(UIView *stockBar);
-// For a change of Spotify's selected controller from outside our bar (a link, the side drawer). Every other caller
-// uses syncBar, which trusts lastRealItem: Spotify's label colors never clear for a tab the mod added, so
-// rescanning them would snap the selection back to the old tab.
+// For a change of Spotify's selected controller from outside our bar (a link, the side drawer): the bottom search row
+// goes by Spotify's labels at once.
 static void syncBarExternalChange(UIView *stockBar);
 static void syncBarCore(UIView *stockBar, BOOL rescanSelection);
 static void followCreateClose(UIView *stockBar);
@@ -321,8 +341,8 @@ static void turnCreate(UIView *disc, UIView *glyph, BOOL open, void (^layoutPose
     disc.backgroundColor = tinted ? accent : UIColor.whiteColor;
     UIImage *image = [glyph isKindOfClass:UIImageView.class] ? ((UIImageView *)glyph).image : nil;
     disc.layer.mask = tinted ? discHole(image, disc.bounds.size.width) : nil;
-    if (!target && !open) {
-        [UIView performWithoutAnimation:^{ applyCreatePose(disc, glyph, NO); if (layoutPose) layoutPose(); }];
+    if ((!target && !open) || SGRReduceMotion()) {
+        [UIView performWithoutAnimation:^{ applyCreatePose(disc, glyph, open); if (layoutPose) layoutPose(); }];
         return;
     }
     [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0
@@ -348,6 +368,7 @@ static char kNavDimKey, kCircleDimKey;
 @interface SGRLegacyCircle : UIControl
 @property (nonatomic, strong, readonly) UIImageView *glyph;
 @property (nonatomic, copy) void (^onTap)(void);
+@property (nonatomic, copy) NSString *place;   // its tab, for the double tap the user set (TapActions.h)
 @property (nonatomic, weak) UITabBarItem *item;
 @property (nonatomic) BOOL holdsCreate;
 // Shows or hides the circle; asked for inside an animation it moves in that animation.
@@ -355,6 +376,7 @@ static char kNavDimKey, kCircleDimKey;
 // The circle while the capsule's own glass stands in its place, rolling out of it or back into it (placeCompact): no glass
 // of its own, full size, its glyph at `alpha`. Counts as hidden, so a setShown:YES after it brings the glass back.
 - (void)holdGlyphOnly:(CGFloat)alpha;
+- (void)setRollRimProgress:(CGFloat)progress;
 // Create's menu open: the plus turns 45 degrees onto a white disc, as on the capsule's own Create button.
 - (void)setCreateOpen:(BOOL)open;
 - (void)setHeld:(BOOL)held animated:(BOOL)animated;
@@ -375,6 +397,7 @@ static char kNavDimKey, kCircleDimKey;
     CAGradientLayer *_heldLongSpecular;
     CAShapeLayer *_heldSpecularPath;
     CALayer *_heldRimOverlay;
+    CALayer *_restRimHost;
     BOOL _outwardGuardLeft;
     BOOL _held;
     CGPoint _trackingStart, _trackingDelta;
@@ -466,7 +489,6 @@ static char kNavDimKey, kCircleDimKey;
         // The glyph remains outside this subtree and does not move.
         [_heldEdge.layer addSublayer:_heldRimOverlay];
     }
-    self.isAccessibilityElement = YES;
     self.accessibilityTraits = UIAccessibilityTraitButton;
     [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
     return self;
@@ -498,8 +520,14 @@ static char kNavDimKey, kCircleDimKey;
     // This particular rim must live on the circle host: minimisation hides
     // _pane and lets the tab capsule supply the circle's glass backdrop.
     if (SGUseLegacyGlass() && _outwardGuardLeft) {
-        SGLegacyGlassSpecular(self.layer, quiet, quietRadius);
-        SGLegacyGlassSetSpecularHidden(self.layer, !_shown);
+        if (!_restRimHost) {
+            _restRimHost = [CALayer layer];
+            _restRimHost.name = @"Vitrine.LegacyCompactRestRim";
+            _restRimHost.zPosition = 100;
+            _restRimHost.opacity = _shown ? 1 : 0;
+            [self.layer addSublayer:_restRimHost];
+        }
+        SGLegacyGlassSpecular(_restRimHost, quiet, quietRadius);
     }
     if (_heldEdge) {
         CGRect expanded = CGRectInset(quiet, -8, -8); // 70pt raised circle from 54pt rest
@@ -568,17 +596,19 @@ static char kNavDimKey, kCircleDimKey;
     [_heldEdge setBackdropOuterEdgeGuardLeft:left right:!left];
     if ([_pane isKindOfClass:SGLegacyGlassView.class])
         [(SGLegacyGlassView *)_pane setBackdropOuterEdgeGuardLeft:left right:!left];
-    SGLegacyGlassSetSpecularHidden(self.layer, !left || !_shown);
+    if (_restRimHost && _restRimHost.hidden == left) _restRimHost.hidden = !left;
 }
 
 - (void)setShown:(BOOL)shown {
+    // Before the early return: holdGlyphOnly already counts as hidden, and a roll cut short leaves the rim part way.
+    [self setRollRimProgress:shown ? 1 : 0];
+    self.isAccessibilityElement = shown;   // VoiceOver reads a button whose parts are all clear
     if (_configured && _shown == shown) return;
     _configured = YES;
     _shown = shown;
     SGRShowGlass(_pane, shown && !_capsuleBacked);
     _film.alpha = shown && !_capsuleBacked ? 1 : 0;
     _glyph.alpha = shown ? 1 : 0;
-    SGLegacyGlassSetSpecularHidden(self.layer, !_outwardGuardLeft || !shown);
     self.transform = shown ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.6, 0.6);
     self.userInteractionEnabled = shown;
     if (!shown) { [self setHeld:NO animated:NO]; [self setCreateOpen:NO]; }
@@ -589,17 +619,24 @@ static char kNavDimKey, kCircleDimKey;
     _capsuleBacked = backed;
     SGRShowGlass(_pane, _shown && !backed);
     _film.alpha = _shown && !backed ? 1 : 0;
-    // Unlike _pane, the shared specular stays visible after the capsule roll.
-    SGLegacyGlassSetSpecularHidden(self.layer, !_outwardGuardLeft || !_shown);
+}
+
+- (void)setRollRimProgress:(CGFloat)progress {
+    if (_restRimHost && fabs(_restRimHost.opacity - progress) > 0.001) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _restRimHost.opacity = progress;
+        [CATransaction commit];
+    }
 }
 
 - (void)holdGlyphOnly:(CGFloat)alpha {
     _configured = YES;
     _shown = NO;
+    self.isAccessibilityElement = NO;
     SGRShowGlass(_pane, NO);
     _film.alpha = 0;
     _glyph.alpha = alpha;
-    SGLegacyGlassSetSpecularHidden(self.layer, YES);
     self.transform = CGAffineTransformIdentity;
     self.userInteractionEnabled = NO;
     // endTracking may already have set _held=NO but left a release spring
@@ -768,7 +805,8 @@ static char kNavDimKey, kCircleDimKey;
 }
 
 - (void)tapped {
-    if (self.onTap) self.onTap();
+    if (!self.onTap || SGTapWaits(self.place, self.onTap, nil)) return;
+    self.onTap();
 }
 
 @end
@@ -891,6 +929,39 @@ static UIView *activeStockSource(UIView *stockBar) {
     return nil;
 }
 
+// The tab whose page is on screen: one the user added while its page is up, else Spotify's. Nil when it is not on the bar.
+static UIView *openTabSource(UIView *stockBar) {
+    UIView *lit = SGRNavbarLitTab();
+    return [tabItems(stockBar) containsObject:lit] ? lit : activeStockSource(stockBar);
+}
+
+// Whether the pill is somewhere on purpose: under a finger, on a tab just tapped or on Create while its menu is up.
+static BOOL pillHeld(SGRLegacyTabBar *bar) {
+    return bar.awaitingCreateClose || CACurrentMediaTime() < bar.handUntil;
+}
+
+// The tab the bar shows as open, or is about to.
+static UIView *shownSource(SGRLegacyTabBar *bar, UIView *stockBar) {
+    UIView *open = pillHeld(bar) ? nil : openTabSource(stockBar);
+    return open ?: (bar.apartSelected ? bar.apartSource : sourceForItem(bar, bar.lastRealItem));
+}
+
+static void lightOpenTab(SGRLegacyTabBar *bar, UIView *stockBar) {
+    if (pillHeld(bar)) return;
+    UIView *open = openTabSource(stockBar);
+    if (open ? open == bar.apartSource && !bar.folded : bar.apartSelected) {
+        // With the apart tab open the capsule has no tab selected (no pill).
+        bar.apartSelected = YES;
+        if (bar.selectedItem) bar.selectedItem = nil;
+        return;
+    }
+    UITabBarItem *item = open ? itemForSource(bar, open) : bar.lastRealItem;
+    if (!item) return;
+    bar.apartSelected = NO;
+    if (bar.selectedItem != item) bar.selectedItem = item;
+    bar.lastRealItem = item;
+}
+
 // A window-hosted Search dock can outlive a tab selection/layout pass.
 static BOOL searchInputOwnsBar(UIView *stockBar) {
     if (!SGHidden(SGRKeyBottomSearch)) return NO;
@@ -938,12 +1009,24 @@ static BOOL captureGlyphs(UIView *live, UITabBarItem *item) {
     return YES;
 }
 
+// A tab of the mod's own gets a new icon view with each icon the user gives it (Navbar.x), and keeps its item.
+static BOOL hasNewIcon(UIView *source, UIView *live, UITabBarItem *item) {
+    return SGClassIs(source.class, @"SGRTabItemView") && live != objc_getAssociatedObject(item, &kLearnedFromKey);
+}
+
 // Both pictures of a tab. Create has no filled variant, so it takes each state's picture from the live view the
 // first time it is seen in that state.
 static void learnGlyphs(UIView *source, UITabBarItem *item) {
     UIView *live = iconIn(source);
     if (!live || live.bounds.size.width < 2) return;
     CGSize size = live.bounds.size;
+    if (hasNewIcon(source, live, item)) {
+        item.image = item.selectedImage = nil;
+        objc_setAssociatedObject(item, &kGlyphsTakenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(item, &kFilledLiveKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(item, &kOutlineLiveKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(item, &kLearnedFromKey, live, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (!item.image) item.image = renderLayer(live.layer, size);
     if (!item.selectedImage) item.selectedImage = renderLayer(live.layer, size);
     NSNumber *attempts = objc_getAssociatedObject(item, &kGlyphsTakenKey);
@@ -970,7 +1053,7 @@ static void learnGlyphs(UIView *source, UITabBarItem *item) {
 
 static BOOL glyphNeedsRetry(UIView *source, UITabBarItem *item) {
     UIView *live = iconIn(source);
-    return !item.image || !item.selectedImage ||
+    return !item.image || !item.selectedImage || hasNewIcon(source, live, item) ||
         (!isCreateSource(source) && [live respondsToSelector:@selector(setIsActive:)] &&
          [objc_getAssociatedObject(item, &kGlyphsTakenKey) unsignedIntegerValue] < 4 &&
          (!objc_getAssociatedObject(item, &kFilledLiveKey) || !objc_getAssociatedObject(item, &kOutlineLiveKey)));
@@ -985,7 +1068,7 @@ static BOOL glyphNeedsRetry(UIView *source, UITabBarItem *item) {
 // persistent view transforms, so rapid retaps cannot accumulate hidden state.
 static NSArray<UIView *> *tabButtons(UITabBar *bar);
 static void bumpIcon(UITabBar *bar, UITabBarItem *item) {
-    if (!item) return;
+    if (!item || SGRReduceMotion()) return;
     NSUInteger index = [bar.items indexOfObject:item];
     NSArray<UIView *> *buttons = tabButtons(bar);
     UIView *button = index < buttons.count ? buttons[index] : nil;
@@ -1553,16 +1636,49 @@ static void alignTabContent(UITabBar *bar) {
     NSUInteger index = item ? [self.items indexOfObject:item] : NSNotFound;
     if (index == NSNotFound || index >= self.sources.count) return;
     UIView *source = self.sources[index];
+    // The finger lifting after a hold: the drag has picked that tab. Never a first tap of two: by the end of that wait
+    // Home would be tapped under Mod Settings.
+    if (self.holding) {
+        [self showOpenTab];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    // Past the wait for a second tap, which ends in openItem: or in the action.
+    [self holdPillFor:0.3 + kLabelRepaint];
+    if (SGTapWaits(SGBarTabID(source), ^{ [weakSelf openItem:item]; }, ^{ [weakSelf holdPillFor:kLabelRepaint]; })) return;
+    [self openItem:item];
+}
+
+// The pill stays where it is for that long, then goes to the open tab.
+- (void)holdPillFor:(CFTimeInterval)seconds {
+    CFTimeInterval until = self.handUntil = CACurrentMediaTime() + seconds;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // Another touch or tap since then has a wait of its own.
+        if (weakSelf.handUntil == until) [weakSelf showOpenTab];
+    });
+}
+
+// The pill on the open tab now.
+- (void)showOpenTab {
+    self.handUntil = 0;
+    UIView *stockBar = self.stockBar;
+    if (stockBar) syncBar(stockBar);
+}
+
+- (void)openItem:(UITabBarItem *)item {
+    NSUInteger index = item ? [self.items indexOfObject:item] : NSNotFound;
+    if (index == NSNotFound || index >= self.sources.count) return;
+    UIView *source = self.sources[index];
     if (isCreateSource(source)) {
-        // The pill sits on Create while the menu is up and goes back to lastRealItem once it is gone.
+        // The pill sits on Create while the menu is up and goes back to the open tab once it is gone.
         UIView *stockBar = self.stockBar;
         [self rememberOpenTab];
         self.createEpoch++;
         forwardTap(source);
-        // The apart tab stays the open one while Create's menu is up over it.
-        BOOL apartSelected = self.apartSelected;
         self.selectedItem = item;
-        self.apartSelected = apartSelected;
+        // The apart tab stays the open one while Create's menu is up over it. The finger on Create cleared that.
+        self.apartSelected = stockBar && self.apartSource && !self.folded && openTabSource(stockBar) == self.apartSource;
         setCreateOpen(self, YES);
         if (stockBar) {
             followCreateClose(stockBar);
@@ -1588,16 +1704,12 @@ static void alignTabContent(UITabBar *bar) {
         if (!SGRIsSearchTab(source)) self.lastNonSearchSource = source;
     }
     self.lastRealItem = item;
-    // Home tapped while on Home pops Spotify's stack, which would take Mod Settings straight off it.
-    if (!self.holding) {
-        if (isHome(source, self.stockBar)) SGRHomeLegacyResetFilterSelection();
-        forwardTap(source);
-    }
-    // Spotify repaints its labels a moment later; a tap it did not take snaps the selection back.
-    UIView *stockBar = self.stockBar;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (stockBar) syncBar(stockBar);
-    });
+    if (isHome(source, self.stockBar)) SGRHomeLegacyResetFilterSelection();
+    // A tap Spotify did not take, or a link that opened no page, gives the pill back.
+    [self holdPillFor:kLabelRepaint];
+    UIView *was = SGRNavbarLitTab();
+    SGRNavbarForgetTap();
+    SGRNavbarPassTap(source, self.stockBar, was);
 }
 
 // The apart tab's round button tapped, as the capsule's own tap would be: Create pops its menu, any other tab is
@@ -1618,13 +1730,11 @@ static void alignTabContent(UITabBar *bar) {
     if (SGHidden(SGRKeyBottomSearch) && !SGRIsSearchTab(source)) self.lastNonSearchSource = source;
     self.selectedItem = nil;
     if (isHome(source, stockBar)) SGRHomeLegacyResetFilterSelection();
-    forwardTap(source);
-    if (!stockBar) return;
-    syncBar(stockBar);
-    // Spotify repaints its labels a moment later.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        syncBar(stockBar);
-    });
+    [self holdPillFor:kLabelRepaint];
+    UIView *was = SGRNavbarLitTab();
+    SGRNavbarForgetTap();
+    SGRNavbarPassTap(source, stockBar, was);
+    if (stockBar) syncBar(stockBar);
 }
 
 // UIKit's item views are private: the item under a touch is the one whose title label or glyph is nearest.
@@ -1687,12 +1797,17 @@ static void alignTabContent(UITabBar *bar) {
     return CGRectIsNull(unionFrame) ? NAN : CGRectGetMidX(unionFrame);
 }
 
+- (UIView *)sourceHeld:(UIGestureRecognizer *)hold {
+    UITabBarItem *hit = [self itemAt:[hold locationInView:self]];
+    NSUInteger index = hit ? [self.items indexOfObject:hit] : NSNotFound;
+    return index < self.sources.count ? self.sources[index] : nil;
+}
+
 // UIView asks itself this for its own recognizers too, so only the hold is answered here.
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)recognizer {
     if (recognizer != self.hold) return [super gestureRecognizerShouldBegin:recognizer];
-    UITabBarItem *hit = [self itemAt:[recognizer locationInView:self]];
-    NSUInteger index = hit ? [self.items indexOfObject:hit] : NSNotFound;
-    return index < self.sources.count && isHome(self.sources[index], self.stockBar);
+    UIView *source = [self sourceHeld:recognizer];
+    return isHome(source, self.stockBar) || SGTapActionOf(SGBarTabID(source), SGTapHold);
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
@@ -1702,7 +1817,9 @@ static void alignTabContent(UITabBar *bar) {
 - (void)held:(UILongPressGestureRecognizer *)hold {
     if (hold.state == UIGestureRecognizerStateBegan) {
         self.holding = YES;
-        SGOpenModSettings(self);
+        UIView *source = [self sourceHeld:hold];
+        if (isHome(source, self.stockBar)) SGOpenModSettings(self);
+        else SGTapHeld(SGBarTabID(source));
     } else if (hold.state != UIGestureRecognizerStateChanged) {
         // The bar may still pick Home as the finger lifts, after this.
         __weak typeof(self) weakSelf = self;
@@ -1711,6 +1828,8 @@ static void alignTabContent(UITabBar *bar) {
         });
     }
 }
+
+static const CGFloat kLetGoOutside = 44;
 
 // The lens provides its anchored (not raw-finger) horizontal target.
 // The selection is the nearest tab at every touch update; release switches Spotify's content like a plain tap.
@@ -1728,6 +1847,7 @@ static void alignTabContent(UITabBar *bar) {
 
     if (g.state == UIGestureRecognizerStateBegan) {
         self.gestureStartItem = self.selectedItem;
+        self.handUntil = INFINITY;
         setBarPressed(self, YES);
     }
 
@@ -1747,8 +1867,9 @@ static void alignTabContent(UITabBar *bar) {
         } else {
             [lens moveTouchToX:hostX];
         }
-    } else if (g.state == UIGestureRecognizerStateEnded) {
+    } else if (g.state == UIGestureRecognizerStateEnded && CGRectContainsPoint(CGRectInset(self.bounds, -kLetGoOutside, -kLetGoOutside), g.currentLocation)) {
         setBarPressed(self, NO);
+        [self holdPillFor:kLabelRepaint];
         // Create is selected before the bubble is let go, so it settles on Create and not back on the open tab.
         if (itemIsCreate && !self.apartSelected) {
             self.selectedItem = item;
@@ -1764,17 +1885,15 @@ static void alignTabContent(UITabBar *bar) {
             }
             [self tabBar:self didSelectItem:item];
             if (item == self.gestureStartItem) bumpIcon(self, item);
-        } else if (stockBar) {
-            syncBar(stockBar);
+        } else {
+            [self showOpenTab];
         }
         self.gestureStartItem = nil;
-    } else if (g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
+    } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
+        // Let go well away from the bar changes nothing, as with a button.
         setBarPressed(self, NO);
-        // A cancelled drag (e.g. an incoming modal) must not leave Create
-        // selected when its menu was never opened.
-        if (self.gestureStartItem && !self.awaitingCreateClose) self.selectedItem = self.gestureStartItem;
         [[self lens] cancelTouch];
-        if (stockBar) syncBar(stockBar);
+        [self showOpenTab];
         self.gestureStartItem = nil;
     }
 }
@@ -1818,8 +1937,8 @@ static BOOL createMenuIsUp(UIView *stockBar) {
     return containerOf(stockBar).presentedViewController != nil || SGRCreateMenuUp(stockBar);
 }
 
-// Once the menu is gone the selection follows Spotify if the menu took it to another tab, and otherwise goes back to
-// the tab the user was on (which may be one of the mod's own). Looked at twice, since Spotify repaints its labels late.
+// Once the menu is gone the pill goes to the open tab, which may be another one now. Looked at twice, since Spotify
+// repaints its labels late.
 static void settleAfterCreate(UIView *stockBar) {
     SGRLegacyTabBar *bar = objc_getAssociatedObject(stockBar, &kBarKey);
     if (!bar) return;
@@ -1833,8 +1952,6 @@ static void settleAfterCreate(UIView *stockBar) {
         syncBarExternalChange(stockBar);
         return;
     }
-    UITabBarItem *back = bar.apartSelected ? nil : bar.lastRealItem;
-    if ((back || bar.apartSelected) && bar.selectedItem != back) bar.selectedItem = back;
     syncBar(stockBar);
     // Spotify shows the now playing bar again as the menu goes, in its place above the tab bar: the minimized
     // bar stays minimized, so the card goes back between the circles at once.
@@ -1912,7 +2029,14 @@ static void tapItem(UIView *stockBar, UITabBarItem *item) {
     NSUInteger index = item ? [bar.items indexOfObject:item] : NSNotFound;
     if (index >= bar.sources.count) return;
     if (!isCreateSource(bar.sources[index])) bar.selectedItem = item;
-    [bar tabBar:bar didSelectItem:item];
+    [bar openItem:item];
+}
+
+// The double tap and the hold the user set for the tab a circle stands for.
+static void takeTaps(SGRLegacyCircle *circle, UIView *source) {
+    circle.place = SGBarTabID(source);
+    SGTapAttach(circle, circle.place);
+    SGTapSpeak(circle, circle.place);
 }
 
 static SGRLegacyCircle *makeCircle(UIView *host, const void *key) {
@@ -1944,6 +2068,7 @@ static char kGlassMaskKey, kTintMaskKey;
 + (instancetype)beginWithGlass:(UIView *)glass masks:(NSArray<UIView *> *)masks
                        clipping:(NSArray<UIView *> *)views;
 - (void)followUntilSettled:(dispatch_block_t)completion;
+- (void)followRimOf:(SGRLegacyCircle *)circle atDiameter:(CGFloat)diameter;
 @end
 
 @implementation SGRRollRadius {
@@ -1952,6 +2077,8 @@ static char kGlassMaskKey, kTintMaskKey;
     NSArray<CALayer *> *_clipMasks;
     NSArray *_originalMasks;
     __weak UIView *_glass;
+    __weak SGRLegacyCircle *_rimCircle;
+    CGFloat _rimDiameter;
     dispatch_block_t _completion;
 }
 
@@ -1988,6 +2115,19 @@ static SGRRollRadius *sg_rollRadius;
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 
+- (void)followRimOf:(SGRLegacyCircle *)circle atDiameter:(CGFloat)diameter {
+    _rimCircle = circle;
+    _rimDiameter = diameter;
+    [self updateRimForWidth:_masks.firstObject.bounds.size.width];
+}
+
+- (void)updateRimForWidth:(CGFloat)width {
+    if (!_rimCircle || _rimDiameter <= 0) return;
+    // Fade in as the rolling capsule narrows into the resting circle.
+    CGFloat progress = MAX(0, MIN(1, (2 * _rimDiameter - width) / _rimDiameter));
+    [_rimCircle setRollRimProgress:progress];
+}
+
 - (void)updateClipUsingPresentation:(BOOL)usePresentation {
     CALayer *glass = _glass.layer;
     CALayer *shape = _masks.firstObject.layer;
@@ -2019,6 +2159,8 @@ static SGRRollRadius *sg_rollRadius;
         CGFloat radius = MIN(size.width, size.height) / 2;
         if (mask.layer.cornerRadius != radius) mask.layer.cornerRadius = radius;
     }
+    CALayer *shape = _masks.firstObject.layer;
+    [self updateRimForWidth:(shape.presentationLayer ?: shape).bounds.size.width];
     [self updateClipUsingPresentation:YES];
     [CATransaction commit];
     if (settled || !_glass.window) {
@@ -2075,16 +2217,18 @@ static void finishRollGlyph(SGRLegacyTabBar *bar, UIView *host, SGRLegacyLens *l
     }];
 }
 
-static UIImageView *beginUnfoldGlyph(SGRLegacyTabBar *bar, UIView *host, SGRLegacyCircle *lead,
-                                     UITabBarItem *item, SGRLegacyLens *lens, CGPoint *destination,
-                                     CGRect *destinationBounds) {
+static UIImageView *beginRollGlyph(SGRLegacyTabBar *bar, UIView *host, SGRLegacyCircle *lead,
+                                   UITabBarItem *item, SGRLegacyLens *lens, BOOL compact, CGRect currentFrame,
+                                   CGPoint *destination, CGRect *destinationBounds) {
     NSUInteger index = item ? [bar.items indexOfObjectIdenticalTo:item] : NSNotFound;
     NSArray<UIView *> *buttons = tabButtons(bar);
     if (index >= buttons.count || !lead.glyph.image) return nil;
     UIImageView *target = objc_getAssociatedObject(buttons[index], &kGlyphOverlayKey);
     if (!target || target.hidden || CGRectIsEmpty(target.bounds)) return nil;
-    *destination = [target.superview convertPoint:target.center toView:host];
-    *destinationBounds = target.bounds;
+    CGPoint tabCenter = [target.superview convertPoint:target.center toView:host];
+    CGPoint circleCenter = [lead.glyph.superview convertPoint:lead.glyph.center toView:host];
+    *destination = compact ? circleCenter : tabCenter;
+    *destinationBounds = compact ? lead.glyph.bounds : target.bounds;
     UIColor *tint = lead.glyph.tintColor ?: UIColor.whiteColor;
     UIImage *movingImage = [templateOf(lead.glyph.image) imageWithTintColor:tint renderingMode:UIImageRenderingModeAlwaysOriginal];
     UIImageView *moving = [[UIImageView alloc] initWithImage:movingImage];
@@ -2094,8 +2238,12 @@ static UIImageView *beginUnfoldGlyph(SGRLegacyTabBar *bar, UIView *host, SGRLega
     moving.accessibilityIdentifier = @"Vitrine.LegacyTabBarRollGlyph";
     moving.layer.zPosition = 100;
     [UIView performWithoutAnimation:^{
-        moving.bounds = lead.glyph.bounds;
-        moving.center = [lead.glyph.superview convertPoint:lead.glyph.center toView:host];
+        moving.bounds = CGRectIsEmpty(currentFrame)
+            ? (compact ? target.bounds : lead.glyph.bounds)
+            : (CGRect){CGPointZero, currentFrame.size};
+        moving.center = CGRectIsEmpty(currentFrame)
+            ? (compact ? tabCenter : circleCenter)
+            : CGPointMake(CGRectGetMidX(currentFrame), CGRectGetMidY(currentFrame));
         [host addSubview:moving];
         bar.rollGlyph = moving;
         bar.rollGlyphItem = item;
@@ -2158,10 +2306,13 @@ static void placeCompact(UIView *stockBar, SGRLegacyTabBar *bar, UIView *host, N
     // When compact mode is active on either the tab bar or mini player, match iOS 26's 48pt visible circle
     // (56pt hit target with 4pt quiet glass inset) at symmetric 28pt visual outer margins.
     BOOL compactSizing = SGRIsMinimizedCircleCompact();
-    // Bottom Search owns its row; the general compact tab setting sizes the other tabs.
-    CGFloat targetCompactSide = searchMode ? kBottomSearchSide : (compactSizing ? 56 : kNavCompactCircleSide);
-    CGFloat normalCompactEdge = compactSizing ? kNavGlassMargin + 8 : kNavGlassMargin + 5;
-    CGFloat compactEdge = searchMode ? (sg_minimized ? 21 : kBottomSearchMargin) : normalCompactEdge;
+    // Bottom Search and the minimized player share the same 48 pt controls across tabs. Not tied to sg_minimized: the
+    // expanding capsule starts from this same circle.
+    BOOL matchPlayerSizing = searchMode || SGHidden(SGRKeyBottomSearch);
+    CGFloat targetCompactSide = matchPlayerSizing ? kBottomSearchSide : (compactSizing ? 56 : kNavCompactCircleSide);
+    // The compact circle's visible edge matches the player card's 28 pt trailing margin.
+    CGFloat normalCompactEdge = compactSizing ? kNavGlassMargin + (matchPlayerSizing ? 12 : 8) : kNavGlassMargin + 5;
+    CGFloat compactEdge = searchMode && !sg_minimized ? kBottomSearchMargin : normalCompactEdge;
     CGRect card = SGRNowPlayingCardFrameIn(host, NULL);
     CGFloat side = compact ? MIN(targetCompactSide, platter.size.height)
                            : MIN(CGRectIsNull(card) ? kNavCircleSide : card.size.height, platter.size.height);
@@ -2175,7 +2326,7 @@ static void placeCompact(UIView *stockBar, SGRLegacyTabBar *bar, UIView *host, N
     CGFloat leadSide = MIN(targetCompactSide, platter.size.height);
     CGRect compactLead = CGRectMake(compactEdge,
                                    CGRectGetMidY(platter) - leadSide / 2, leadSide, leadSide);
-    CGRect quietCircle = searchMode ? compactLead : CGRectInset(compactLead, 4, 4);
+    CGRect quietCircle = matchPlayerSizing ? compactLead : CGRectInset(compactLead, 4, 4);
     if (wideSearch) sg_trailFrame = wideSearchSlot(host, platter);
     else if (searchMode && sg_minimized) sg_trailFrame = CGRectMake(CGRectGetWidth(host.bounds) - compactMargin - side, circleY, side, side);
     else if (!trailSource) sg_trailFrame = CGRectZero;
@@ -2211,8 +2362,9 @@ static void placeCompact(UIView *stockBar, SGRLegacyTabBar *bar, UIView *host, N
         [trail setOutwardRefractionGuardOnLeft:NO];
     }
     [lead setCompactSizing:YES];
-    [lead setBottomSearchSizing:searchMode];
+    [lead setBottomSearchSizing:matchPlayerSizing];
     [trail setCompactSizing:compact];
+    [trail setBottomSearchSizing:compact && matchPlayerSizing];
     UIView *leadSource = leavingSearch ? (sourceForItem(bar, lead.item) ?: bar.lastNonSearchSource) : bar.lastNonSearchSource;
     CGRect leadOrigin = tabOriginFrame(bar, leadSource, platter, apartFrame, leadSide);
     if (enteringSearch && !wasCompact && !CGRectIsEmpty(leadOrigin) && UIView.inheritedAnimationDuration > 0) {
@@ -2249,6 +2401,7 @@ static void placeCompact(UIView *stockBar, SGRLegacyTabBar *bar, UIView *host, N
         lead.item = leadItem;
         UIView *labelSource = sourceForItem(bar, leadItem);
         lead.accessibilityLabel = labelSource ? labelIn(labelSource).text : nil;
+        takeTaps(lead, labelSource);
         if (!lead.onTap) {
             __weak SGRLegacyCircle *weakLead = lead;
             // As the Music app's circle and TabBar.x's do: tapping the minimized bar's active tab brings the
@@ -2292,6 +2445,7 @@ static void placeCompact(UIView *stockBar, SGRLegacyTabBar *bar, UIView *host, N
         trail.holdsCreate = trailSource && isCreateSource(trailSource);
         if (!trail.holdsCreate) [trail setCreateOpen:NO];
         trail.accessibilityLabel = trailSource ? labelIn(trailSource).text : nil;
+        takeTaps(trail, trailSource);
         if (!trail.onTap) {
             __weak SGRLegacyCircle *weakTrail = trail;
             trail.onTap = ^{
@@ -2386,8 +2540,14 @@ static void placeCompact(UIView *stockBar, SGRLegacyTabBar *bar, UIView *host, N
     }
     UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut;
     void (^tabsFade)(void) = ^{ bar.alpha = compact ? 0 : 1; };
-    if (bar.rollGlyph && (changed || bar.rollGlyphItem != leadItem))
+    CGRect currentGlyphFrame = CGRectZero;
+    if (bar.rollGlyph && (changed || bar.rollGlyphItem != leadItem)) {
+        if (roll && bar.rollGlyphItem == leadItem) {
+            CALayer *glyphLayer = bar.rollGlyph.layer;
+            currentGlyphFrame = (glyphLayer.presentationLayer ?: glyphLayer).frame;
+        }
         finishRollGlyph(bar, host, (SGRLegacyLens *)selPill);
+    }
     if (roll) {
         BOOL bottomSearch = SGHidden(SGRKeyBottomSearch);
         NSUInteger generation = ++sg_rollGeneration;
@@ -2416,13 +2576,14 @@ static void placeCompact(UIView *stockBar, SGRLegacyTabBar *bar, UIView *host, N
             if (bar.selectedArtwork) [clipped addObject:bar.selectedArtwork];
             follower = [SGRRollRadius beginWithGlass:navGlass masks:@[glassMask, tintMask] clipping:clipped];
             [lead holdGlyphOnly:compact ? 0 : 1];
+            [follower followRimOf:lead atDiameter:quietCircle.size.width];
         }];
         for (UIView *mask in @[glassMask, tintMask]) mask.frame = compact ? dot : full;
         navGlass.transform = navTint.transform = compact ? slid : CGAffineTransformIdentity;
         CGPoint glyphDestination = CGPointZero;
         CGRect glyphBounds = CGRectZero;
-        UIImageView *moving = compact ? nil : beginUnfoldGlyph(bar, host, lead, leadItem,
-            (SGRLegacyLens *)selPill, &glyphDestination, &glyphBounds);
+        UIImageView *moving = compact && searchMode ? nil : beginRollGlyph(bar, host, lead, leadItem,
+            (SGRLegacyLens *)selPill, compact, currentGlyphFrame, &glyphDestination, &glyphBounds);
         if (moving) {
             // Inherit exactly the capsule's spring, including its endpoint.
             moving.center = glyphDestination;
@@ -2455,6 +2616,7 @@ static void placeCompact(UIView *stockBar, SGRLegacyTabBar *bar, UIView *host, N
                     // different 54pt effect after the roll caused the flash.
                     [weakLead setCapsuleGlassBacking:YES];
                     [weakLead setShown:YES];
+                    finishRollGlyph(bar, host, (SGRLegacyLens *)selPill);
                 } else {
                     [weakLead setShown:NO];
                     finishRollGlyph(bar, host, (SGRLegacyLens *)selPill);
@@ -2591,12 +2753,21 @@ CGRect SGRLegacyTabBarInlineSlot(UIView *host, CGFloat height) {
     return slot;
 }
 
+CGRect SGRLegacyTabBarMinimizedRow(UIView *host) {
+    CGRect slot = SGRLegacyTabBarInlineSlot(host, kNavGlassMargin);
+    UIView *barHost = sg_stockBar ? objc_getAssociatedObject(sg_stockBar, &kHostKey) : nil;
+    if (CGRectIsNull(slot) || !barHost || sg_searchMode) return CGRectNull;
+    CGRect row = CGRectUnion(slot, [barHost convertRect:sg_leadFrame toView:host]);
+    return CGRectIsEmpty(sg_trailFrame) ? row : CGRectUnion(row, [barHost convertRect:sg_trailFrame toView:host]);
+}
+
 CGRect SGRLegacyTabBarExpandedGlassRow(UIView *host) {
     UIView *stock = sg_stockBar;
     SGRLegacyTabBar *bar = stock ? objc_getAssociatedObject(stock, &kBarKey) : nil;
     if (!host || !bar.window || !bar.pinnedSearch || stock.traitCollection.horizontalSizeClass != UIUserInterfaceSizeClassCompact)
         return CGRectNull;
-    return CGRectInset([stock convertRect:stock.bounds toView:host], 21, 0);
+    CGRect row = [stock convertRect:stock.bounds toView:host];
+    return CGRectInset(row, (row.size.width - SGRTabPinnedCardWidth(row.size.width, bar.rowWidth)) / 2, 0);
 }
 
 CGRect SGRLegacyTabBarGlassRow(UIView *host) {
@@ -2636,13 +2807,13 @@ static void syncBar(UIView *stockBar) {
     SGRLegacyTabBar *bar = objc_getAssociatedObject(stockBar, &kBarKey);
     UIView *browse = nil;
     if (SGHidden(SGRKeyBottomSearch)) {
-        UIView *open = bar.apartSelected ? bar.apartSource : sourceForItem(bar, bar.lastRealItem);
-        if (SGRIsSearchTab(open)) browse = SGRLegacyBrowseSearchField();
+        if (SGRIsSearchTab(shownSource(bar, stockBar))) browse = SGRLegacyBrowseSearchField();
     }
     BOOL autoSplit = SGHidden(SGRKeyNavbarAutoSplit);
     UIView *trailSig = trailingSource(all) ?: (autoSplit ? autoSplitTrailingSource(all) : nil);
-    NSString *sig = [NSString stringWithFormat:@"%lu|%p|%d|%d|%d|%d|%p", (unsigned long)all.count, trailSig,
-                     SGHidden(SGRKeyNavbarHideLabels) ? 1 : 0, sg_minimized ? 1 : 0, SGRIsMinimizedCircleCompact() ? 1 : 0, autoSplit ? 1 : 0, browse];
+    NSString *sig = [NSString stringWithFormat:@"%lu|%p|%d|%d|%d|%d|%d|%p", (unsigned long)all.count, trailSig,
+                     SGHidden(SGRKeyNavbarHideLabels) ? 1 : 0, sg_minimized ? 1 : 0, SGRIsMinimizedCircleCompact() ? 1 : 0, autoSplit ? 1 : 0,
+                     SGRLegacyGroupsShortTabs(all.count) ? 1 : 0, browse];
     NSString *prev = objc_getAssociatedObject(stockBar, &kLayoutSigKey);
     if (![sig isEqualToString:prev]) objc_setAssociatedObject(stockBar, &kLayoutSigKey, sig, OBJC_ASSOCIATION_COPY_NONATOMIC);
     BOOL moves = prev && ![sig isEqualToString:prev] && host.window && !SGRReduceMotion()
@@ -2688,6 +2859,9 @@ static void syncBarCore(UIView *stockBar, BOOL rescanSelection) {
         bar = [[SGRLegacyTabBar alloc] initWithFrame:stockBar.bounds];
         // Outside the navigation stacks Spotify makes dark itself, so the glass would follow a light system.
         bar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        // Spotify's row is composed left to right in every language (placeRow, Navbar.x), and so are the slots, the
+        // pill and the circles here. UIKit would mirror the names alone.
+        bar.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
         // The glass (navGlass) is the bar's only background.
         bar.backgroundColor = UIColor.clearColor;
         // White in every state but the open tab's, which Tabs in the accent may tint.
@@ -2735,7 +2909,7 @@ static void syncBarCore(UIView *stockBar, BOOL rescanSelection) {
     if (autoSplitFold) apartSource = autoSplitTrailingSource(allSources);
     // With few tabs (or when auto-split is active only while minimized) the apart one stays inside the capsule
     // while expanded, and only the minimized bar gives it its round trailing button (placeCompact).
-    BOOL fold = apartSource && (autoSplitFold || allSources.count <= SGRLegacyFoldLimit);
+    BOOL fold = apartSource && (autoSplitFold || SGRLegacyGroupsShortTabs(allSources.count));
     bar.searchSource = bottomSearch ? searchSourceIn(allSources) : nil;
     BOOL pinnedSearch = canShowSearchRow(stockBar, allSources.count) && SGRIsSearchTab(apartSource) && !fold;
     bar.pinnedSearch = pinnedSearch;
@@ -2812,7 +2986,6 @@ static void syncBarCore(UIView *stockBar, BOOL rescanSelection) {
         }
     }
 
-    UITabBarItem *selected = nil;
     BOOL missing = NO;
     NSArray<UITabBarItem *> *liveItems = bar.items;
     if (liveItems.count != sources.count) { bar.rebuildingItems = NO; return; } // transient UIKit rebuild
@@ -2822,6 +2995,8 @@ static void syncBarCore(UIView *stockBar, BOOL rescanSelection) {
         missing |= glyphNeedsRetry(sources[i], item);
         NSString *title = hideLabels ? nil : labelIn(sources[i]).text;
         if (hideLabels ? item.title != nil : title.length && ![title isEqualToString:item.title]) item.title = title;
+        NSString *name = labelIn(sources[i]).text;
+        if (name && ![item.accessibilityLabel isEqualToString:name]) item.accessibilityLabel = name;
         // UIKit lays the icon out as if a label sat under it, so without labels it is nudged down to centre.
         UIEdgeInsets wantInsets = hideLabels && !nativeTabLayout(bar)
             ? UIEdgeInsetsMake(kNavIconOnlyImageShift, 0, -kNavIconOnlyImageShift, 0) : UIEdgeInsetsZero;
@@ -2829,25 +3004,12 @@ static void syncBarCore(UIView *stockBar, BOOL rescanSelection) {
         UIOffset titleOffset = UIOffsetZero; // aligned with the 35pt native caption origin below
         if (item.titlePositionAdjustment.horizontal != titleOffset.horizontal ||
             item.titlePositionAdjustment.vertical != titleOffset.vertical) item.titlePositionAdjustment = titleOffset;
-        if (!selected && isActive(sources[i]) && !isCreateSource(sources[i])) selected = item;
     }
     if (apartSource && !fold) {
         learnGlyphs(apartSource, bar.apartItem);
         missing |= glyphNeedsRetry(apartSource, bar.apartItem);
     }
-    // Only an external change (rescanSelection) trusts the isActive scan over lastRealItem. While Create's menu is
-    // up the pill stays on Create; settleAfterCreate decides where it goes after.
-    if ((rescanSelection && !bar.awaitingCreateClose) || !bar.lastRealItem) {
-        if (selected && (bar.selectedItem != selected || (bottomSearch && bar.apartSelected))) {
-            if (bottomSearch) bar.apartSelected = NO;
-            bar.selectedItem = selected;
-        }
-        if (selected) bar.lastRealItem = selected;
-    }
-    // The apart tab opened by a link or the drawer is read from Spotify's labels; one of the mod's own, from its tap.
-    if ((rescanSelection || (bottomSearch && !bar.lastRealItem)) && !bar.awaitingCreateClose && !selected && apartSource && !fold && !isCreateSource(apartSource) && isActive(apartSource)) bar.apartSelected = YES;
-    // With the apart tab open the capsule has no tab selected (no pill).
-    if (bar.apartSelected && !bar.awaitingCreateClose && bar.selectedItem) bar.selectedItem = nil;
+    lightOpenTab(bar, stockBar);
     // Resolve presentation from the real selected source AND its live Browse
     // button. A modal results page or a missing control falls back to native.
     BOOL wasSearchMode = sg_searchMode;
@@ -2901,6 +3063,7 @@ static void syncBarCore(UIView *stockBar, BOOL rescanSelection) {
         ? SGRTabPinnedSearchWidth(width, platterHeight, SGRGrid, sources.count == 3 ? 290 : naturalWidth)
         : SGRTabPlatterWidth(width, apartRoom, sources.count);
     if (contentWidth <= 8) { bar.rebuildingItems = NO; return; } // transient zero-width layout
+    bar.rowWidth = contentWidth + apartRoom;
     CGFloat itemWidth = naturalWidth > contentWidth
         ? MAX(1, contentWidth / sources.count) : kNavItemWidth;
     if (bar.itemWidth != itemWidth) bar.itemWidth = itemWidth;
@@ -2915,6 +3078,12 @@ static void syncBarCore(UIView *stockBar, BOOL rescanSelection) {
     if (frameChanged || itemsRebuilt) [bar layoutIfNeeded];
     alignTabContent(bar);
     bar.rebuildingItems = NO;
+    static BOOL spoke;
+    if (spoke || SGTapAnySet()) {
+        spoke = YES;
+        NSArray<UIView *> *buttons = tabButtons(bar);
+        for (NSUInteger i = 0; i < buttons.count && i < sources.count; i++) SGTapSpeak(buttons[i], SGBarTabID(sources[i]));
+    }
 
     // A glass capsule behind the bar, as NowPlayingBar.x backs the mini player; radius half its height.
     UIView *navGlass = SGGlassFor(host, &kNavGlassKey);
@@ -2971,13 +3140,18 @@ static void syncBarCore(UIView *stockBar, BOOL rescanSelection) {
     syncLensAccent(bar, host, selPill);
     // The now playing card fills what the circles leave of the row, and follows them when they move.
     static CGRect lastLead, lastTrail;
-    static BOOL following, lastInputActive;
+    static BOOL following, lastInputActive, lastPinnedSearch;
+    static CGFloat lastRowWidth;
     BOOL inputChanged = lastInputActive != inputActive;
     lastInputActive = inputActive;
+    // The card over the expanded bar takes the row's width while search is pinned (SGRLegacyTabBarExpandedGlassRow).
+    BOOL pinnedChanged = lastPinnedSearch != pinnedSearch || (pinnedSearch && fabs(lastRowWidth - bar.rowWidth) > 0.5);
+    lastPinnedSearch = pinnedSearch;
+    lastRowWidth = bar.rowWidth;
     BOOL circlesMoved = !CGRectEqualToRect(lastLead, sg_leadFrame) || !CGRectEqualToRect(lastTrail, sg_trailFrame);
     lastLead = sg_leadFrame;
     lastTrail = sg_trailFrame;
-    if ((inputChanged || wasSearchMode != sg_searchMode || (circlesMoved && (sg_minimized || sg_searchMode))) && !following) {
+    if ((inputChanged || pinnedChanged || wasSearchMode != sg_searchMode || (circlesMoved && (sg_minimized || sg_searchMode))) && !following) {
         following = YES;
         SGRNowPlayingBarFollowTabBar();
         following = NO;
@@ -3059,6 +3233,7 @@ static void itemDidLayOut(UIView *item) {
     sg_passBar = outer;
     sg_itemsLaidOut = outerLaidOut;
     SGRHoldHomeForModSettings(bar);
+    SGRExpandInWideWindow(bar);
     syncBar(bar);
 }
 %end
@@ -3135,6 +3310,11 @@ BOOL SGRLegacyTabBarOn(void) {
 %ctor {
     if (!SGRLegacyTabBarOn()) return;
     %init(LegacyTabBar);
+    // Spotify never paints a tab of the mod's own as selected, so no pass of the bar comes of it.
+    SGStartPageOpened = ^{
+        UIView *stockBar = sg_stockBar;
+        if (stockBar && SGRNavbarLitTab()) [(SGRLegacyTabBar *)objc_getAssociatedObject(stockBar, &kBarKey) showOpenTab];
+    };
     Class gradient = objc_getClass("_TtC23NavigationUI_TabBarImpl18TabBarGradientView");
     if (!gradient) gradient = NSClassFromString(@"NavigationUI_TabBarImpl.TabBarGradientView");
     if (gradient) %init(SGRLegacyTabBarGradient, _TtC23NavigationUI_TabBarImpl18TabBarGradientView = gradient);

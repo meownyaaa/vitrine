@@ -20,7 +20,7 @@
 #import "Core/SGFlagForce.h"
 #import "Core/SGLog.h"
 #import "Headers/SPTPlayer.h"
-#import "Shared/Lyrics/Lyrics.h"
+#import "Shared/Player/EpisodeStep.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/SleepTimer.h"
 #import "Shared/Player/SpeedPitch.h"
@@ -34,7 +34,7 @@ static const NSTimeInterval kUpWithin = 2;
 static const NSTimeInterval kRestoreAfter = 1;
 static const NSTimeInterval kPauseWait = 5;
 
-static NSTimer *sg_check;
+static dispatch_source_t sg_check;
 // A timer of Spotify's: its type, 0 for none, and for a time its end in ms since 1970.
 typedef struct {
     NSUInteger type;
@@ -69,6 +69,7 @@ static void restoreGain(BOOL now) {
 
 static void wentOff(NSString *why) {
     SGLog(@"sleep timer: Spotify's up (%@, %.1f s left), gain held until its pause", why, sg_left);
+    SGEpisodeTimerEnded();
     sg_wentOff = sg_following;
     sg_following = (SGSpotifyTimer){0};
     sg_left = -1;
@@ -83,16 +84,12 @@ static void follow(SPTPlayerState *state, SGSpotifyTimer timer, NSDate *at) {
         sg_following = timer;
         sg_track = track;
         sg_stoodAside = NO;
+        SGEpisodeTimerSet(state);
         SGLog(@"sleep timer: Spotify's set (type %lu, %@), fade %.0f s", (unsigned long)type,
               type == kAtTime ? [NSString stringWithFormat:@"ends in %.0f s", at.timeIntervalSinceNow] : @"end of track",
               SGSleepTimerFade());
     }
-    if ([SGForcedFlagValue(kSpotifyFadeFlag) boolValue]) {
-        if (!sg_stoodAside) SGLog(@"sleep timer: Spotify's own Fade out is forced on, its fade is left to it");
-        sg_stoodAside = YES;
-        if (sg_lowered) restoreGain(YES);
-        return;
-    }
+    if (type == kEndOfTrack && !track) return;   // lost for a moment, which is no other track
     if (type == kEndOfTrack && !(track == sg_track || [track isEqualToString:sg_track])) {
         if (sg_left >= 0 && sg_left < kUpWithin) {
             wentOff(@"the track ended");
@@ -110,6 +107,12 @@ static void follow(SPTPlayerState *state, SGSpotifyTimer timer, NSDate *at) {
         wentOff(@"Spotify paused");
         return;
     }
+    if ([SGForcedFlagValue(kSpotifyFadeFlag) boolValue]) {
+        if (!sg_stoodAside) SGLog(@"sleep timer: Spotify's own Fade out is forced on, its fade is left to it");
+        sg_stoodAside = YES;
+        if (sg_lowered) restoreGain(YES);
+        return;
+    }
     NSTimeInterval fade = SGSleepTimerFade();
     double duration = [state respondsToSelector:@selector(duration)] ? state.duration : 0;
     if (type == kEndOfTrack && duration > 0) fade = MIN(fade, duration);
@@ -117,7 +120,7 @@ static void follow(SPTPlayerState *state, SGSpotifyTimer timer, NSDate *at) {
     if (gain < 1 && !sg_lowered) SGLog(@"sleep timer: Spotify's, fading over %.0f s, %.1f s left", fade, left);
     if (gain < 1 || sg_lowered) SGPlayerSetGain(gain);
     sg_lowered = gain < 1;
-    if (!sg_lowered && left >= 0) SGSleepTimerPutOff(sg_check, left, fade, type == kEndOfTrack);
+    if (!sg_lowered && left >= 0) SGSleepTimerCheckIn(sg_check, SGSleepTimerWait(left, fade, type == kEndOfTrack));
 }
 
 static void check(void);
@@ -140,18 +143,17 @@ static void watch(SPTPlayerState *state) {
     BOOL needed = (timer.type && !sameTimer(timer, sg_wentOff)) || sg_following.type || sg_holdUntil || sg_lowered;
     if (needed == (sg_check != nil)) return;
     if (!needed) {
-        [sg_check invalidate];
+        dispatch_source_cancel(sg_check);
         sg_check = nil;
         return;
     }
-    sg_check = [NSTimer timerWithTimeInterval:kCheckEvery repeats:YES block:^(NSTimer *timer) { check(); }];
-    sg_check.tolerance = kCheckEvery / 10;
-    [NSRunLoop.mainRunLoop addTimer:sg_check forMode:NSRunLoopCommonModes];
+    sg_check = SGSleepTimerMake(^{ check(); });
+    SGSleepTimerCheckIn(sg_check, kCheckEvery);
 }
 
 static void check(void) {
-    SPTPlayerState *state = [(id<SPTPlayer>)SGKaraokePlayer() state];
-    if (!state) return;   // the player not reached yet: keep checking until it is
+    SGSleepTimerCheckIn(sg_check, kCheckEvery);   // unless the fade is found to be far off
+    SPTPlayerState *state = SGPlayerState();   // reported before any check runs (watch)
     NSDate *at;
     SGSpotifyTimer timer = timerIn(state, &at);
 
@@ -188,7 +190,7 @@ static void check(void) {
 - (void)playerStateDidReport:(SPTPlayerState *)state {
     watch(state);
     // A seek, a skip or a timer moved: a check put off for later comes now.
-    if (sg_check.fireDate.timeIntervalSinceNow > kCheckEvery) sg_check.fireDate = NSDate.date;
+    if (sg_check) SGSleepTimerCheckIn(sg_check, 0);
 }
 @end
 

@@ -3,21 +3,23 @@
 //
 // The menu is Spotify's context menu sheet, ContextMenu_InternalImpl.ContextMenuViewController, whose
 // rows come from Swift item factories with no way in (Shared/Player/SpeedPitchMenu.x says more). So the
-// row is the table's footer, as Speed and pitch is its header, and the sheet is the player's by
-// Speed and pitch's own test. Speed and pitch takes the footer when Spotify has a header of its own in
-// the table, so then the footer is left to it and Edit info is left out.
+// row is in the table's footer (Core/SGMenuFooter.h), as Speed and pitch is its header, and the sheet is the
+// player's by Speed and pitch's own test. Speed and pitch takes the footer when Spotify has a header of its own
+// in the table, so then the footer is left to it and Edit info is left out.
 //
 // The menu says nothing of the track it is for, so the row is only offered on the player's own menu,
 // which is for the track playing.
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 #import "Core/SGCore.h"
+#import "Core/SGMenuFooter.h"
+#import "Settings/SGPageStyle.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/SpeedPitch.h"
 #import "LocalFiles.h"
 
 // The sheet's own measures, as Speed and pitch has them.
-static const CGFloat kRowHeight = 56, kSideMargin = 16, kIconSide = 24;
+static const CGFloat kRowHeight = 56, kSideMargin = 16, kIconSide = 24, kTitleGap = 12;
 
 static char kRowKey, kDecidedKey;
 
@@ -41,7 +43,7 @@ static NSArray<NSString *> *fieldKeys(void) {
 }
 
 static NSArray<NSString *> *fieldLabels(void) {
-    return @[@"Title", @"Artist", @"Album"];
+    return @[SGL(@"Title"), SGL(@"Artist"), SGL(@"Album")];
 }
 
 static NSString *trimmed(NSString *text) {
@@ -63,7 +65,10 @@ static NSString *trimmed(NSString *text) {
     UITableViewCell *_coverCell, *_restoreCell;
     UIButton *_coverButton;
     UIImage *_cover;            // the cover the row shows: the stored one, or the one just picked
+    NSData *_coverData;         // a picked one as it is stored
     SGCoverChange _coverChange;
+    NSUInteger _coverChoice;    // counts the choices of a cover, so a picture made for an older one is dropped
+    BOOL _makingCover;          // a picked one is being made, off the main thread; Save waits for it
     BOOL _hasStoredCover;
 }
 
@@ -109,7 +114,7 @@ static NSString *trimmed(NSString *text) {
     _stacks = stacks;
     _labelWidths = widths;
 
-    self.title = @"Edit info";
+    self.title = SGL(@"Edit info");
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancel)];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemSave target:self action:@selector(save)];
     return self;
@@ -120,10 +125,10 @@ static NSString *trimmed(NSString *text) {
     _coverCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     _coverCell.selectionStyle = UITableViewCellSelectionStyleNone;
     UIButtonConfiguration *change = [UIButtonConfiguration plainButtonConfiguration];
-    change.title = @"Change";
+    change.title = SGL(@"Change");
     _coverButton = [UIButton buttonWithConfiguration:change primaryAction:nil];
     _coverButton.showsMenuAsPrimaryAction = YES;
-    _coverButton.accessibilityLabel = @"Change cover";
+    _coverButton.accessibilityLabel = SGL(@"Change cover");
     _coverCell.accessoryView = _coverButton;
     _restoreCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     [self fitLabels];
@@ -166,7 +171,7 @@ static NSString *trimmed(NSString *text) {
 }
 
 - (BOOL)isDirty {
-    if (_coverChange != SGCoverKept) return YES;
+    if (_coverChange != SGCoverKept || _makingCover) return YES;
     for (NSUInteger i = 0; i < _fields.count; i++) {
         if (![[self effectiveName:i] isEqualToString:_shown[fieldKeys()[i]] ?: @""]) return YES;
     }
@@ -183,12 +188,12 @@ static NSString *trimmed(NSString *text) {
 
 - (void)changed {
     BOOL dirty = self.isDirty;
-    self.navigationItem.rightBarButtonItem.enabled = dirty;
+    self.navigationItem.rightBarButtonItem.enabled = dirty && !_makingCover;
     // A swipe down then asks before the changes go (presentationControllerDidAttemptToDismiss:).
     self.modalInPresentation = dirty;
     BOOL restorable = self.differsFromFile;
     UIListContentConfiguration *content = [UIListContentConfiguration cellConfiguration];
-    content.text = @"Restore file's info";
+    content.text = SGL(@"Restore file's info");
     content.textProperties.color = restorable ? UIColor.systemRedColor : UIColor.tertiaryLabelColor;
     _restoreCell.contentConfiguration = content;
     _restoreCell.userInteractionEnabled = restorable;
@@ -197,8 +202,8 @@ static NSString *trimmed(NSString *text) {
 
 - (void)showCover {
     UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
-    content.text = @"Cover";
-    content.secondaryText = !_cover ? @"The file's own" : _coverChange == SGCoverPicked ? @"New picture" : @"Your picture";
+    content.text = SGL(@"Cover");
+    content.secondaryText = SGL(!_cover ? @"The file's own" : _coverChange == SGCoverPicked ? @"New picture" : @"Your picture");
     content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
     content.image = _cover ?: [UIImage systemImageNamed:@"music.note"];
     content.imageProperties.preferredSymbolConfiguration = [UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleTitle2];
@@ -211,16 +216,16 @@ static NSString *trimmed(NSString *text) {
 
     __weak typeof(self) weakSelf = self;
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithArray:@[
-        [UIAction actionWithTitle:@"Choose from Photos" image:[UIImage systemImageNamed:@"photo.on.rectangle"] identifier:nil handler:^(UIAction *action) {
+        [UIAction actionWithTitle:SGL(@"Choose from Photos") image:[UIImage systemImageNamed:@"photo.on.rectangle"] identifier:nil handler:^(UIAction *action) {
             [weakSelf pickCoverFromFiles:NO];
         }],
-        [UIAction actionWithTitle:@"Choose from Files" image:[UIImage systemImageNamed:@"folder"] identifier:nil handler:^(UIAction *action) {
+        [UIAction actionWithTitle:SGL(@"Choose from Files") image:[UIImage systemImageNamed:@"folder"] identifier:nil handler:^(UIAction *action) {
             [weakSelf pickCoverFromFiles:YES];
         }],
     ]];
     if (_cover) {
-        UIAction *remove = [UIAction actionWithTitle:@"Remove cover" image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(UIAction *action) {
-            [weakSelf useCover:nil];
+        UIAction *remove = [UIAction actionWithTitle:SGL(@"Remove cover") image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(UIAction *action) {
+            [weakSelf useCover:nil data:nil];
         }];
         remove.attributes = UIMenuElementAttributesDestructive;
         [items addObject:remove];
@@ -230,11 +235,40 @@ static NSString *trimmed(NSString *text) {
 }
 
 // nil removes the cover: the stored one goes on Save, a picked one goes at once.
-- (void)useCover:(UIImage *)image {
+- (void)useCover:(UIImage *)image data:(NSData *)data {
+    _coverChoice++;
+    _makingCover = NO;
     _cover = image;
+    _coverData = data;
     _coverChange = image ? SGCoverPicked : _hasStoredCover ? SGCoverRemoved : SGCoverKept;
     [self showCover];
     [self changed];
+}
+
+// The picture `read` gives, made into a cover off the main thread, as it can be of any size.
+- (void)pickCover:(UIImage *(^)(void))read {
+    NSUInteger choice = ++_coverChoice;
+    _makingCover = YES;
+    [self changed];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UIImage *picked = read();
+        NSData *data = picked ? SGLocalFileCoverData(picked) : nil;
+        UIImage *cover = data ? [[UIImage imageWithData:data] imageByPreparingForDisplay] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (choice != self->_coverChoice) return;
+            if (cover) {
+                [self useCover:cover data:data];
+                return;
+            }
+            self->_makingCover = NO;
+            [self changed];
+            [self sayNotAnImage];
+        });
+    });
+}
+
+- (void)sayNotAnImage {
+    SGShowNotice(self, SGL(@"Not an Image"), SGL(@"Pick a JPEG, PNG or HEIC file."));
 }
 
 #pragma mark - the actions
@@ -242,12 +276,15 @@ static NSString *trimmed(NSString *text) {
 - (void)restore {
     for (NSUInteger i = 0; i < _fields.count; i++) _fields[i].text = _tags[fieldKeys()[i]];
     [self.view endEditing:YES];
-    [self useCover:nil];
+    [self useCover:nil data:nil];
 }
 
 - (void)save {
     [self.view endEditing:YES];
-    SGLocalFileSaveEdit(_uri, self.names, _coverChange == SGCoverPicked ? _cover : nil, _coverChange != SGCoverRemoved);
+    if (!SGLocalFileSaveEdit(_uri, self.names, _coverData, _coverChange != SGCoverRemoved)) {
+        SGShowNotice(self, SGL(@"The Cover Could Not Be Saved"), SGL(@"Free some space on this device and try again."));
+        return;
+    }
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
@@ -258,11 +295,12 @@ static NSString *trimmed(NSString *text) {
 
 - (void)confirmDiscard {
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Discard changes" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+    [sheet addAction:[UIAlertAction actionWithTitle:SGL(@"Discard Changes") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         [self dismissViewControllerAnimated:YES completion:nil];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Keep editing" style:UIAlertActionStyleCancel handler:nil]];
+    [sheet addAction:[UIAlertAction actionWithTitle:SGL(@"Keep Editing") style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.barButtonItem = self.navigationItem.leftBarButtonItem;
+    SGPresentDark(sheet);
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
@@ -290,7 +328,7 @@ static NSString *trimmed(NSString *text) {
 
 - (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey, id> *)info {
     UIImage *image = info[UIImagePickerControllerOriginalImage];
-    if (image) [self useCover:image];
+    if (image) [self pickCover:^UIImage *{ return image; }];
     [picker dismissViewControllerAnimated:YES completion:nil];
 }
 
@@ -299,17 +337,13 @@ static NSString *trimmed(NSString *text) {
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    NSData *data = urls.firstObject ? [NSData dataWithContentsOfURL:urls.firstObject] : nil;
-    UIImage *image = data ? [UIImage imageWithData:data] : nil;
-    if (image) {
-        [self useCover:image];
-        return;
-    }
-    SGLog(@"local files: %@ is not an image", urls.firstObject.lastPathComponent);
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Not an image" message:@"Pick a JPEG, PNG or HEIC file."
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    NSURL *url = urls.firstObject;
+    [self pickCover:^UIImage *{
+        NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
+        UIImage *image = data ? [UIImage imageWithData:data] : nil;
+        if (!image) SGLog(@"local files: the .%@ file picked is not an image", url.pathExtension);
+        return image;
+    }];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)field {
@@ -330,7 +364,7 @@ static NSString *trimmed(NSString *text) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return section == 0 ? @"Kept by Vitrine for this file. The file itself is not changed." : nil;
+    return section == 0 ? SGL(@"Kept by Vitrine for this file. The file itself is not changed.") : nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -402,14 +436,14 @@ void SGLocalFilePresentEditor(UIViewController *presenter, NSString *uri) {
     _title = [UILabel new];
     _title.font = rowFont();
     _title.textColor = UIColor.whiteColor;
-    _title.text = @"Edit info";
+    _title.text = SGL(@"Edit info");
     for (UIView *view in @[_icon, _title]) {
         view.userInteractionEnabled = NO;
         [self addSubview:view];
     }
     self.isAccessibilityElement = YES;
     self.accessibilityTraits = UIAccessibilityTraitButton;
-    self.accessibilityLabel = @"Edit info";
+    self.accessibilityLabel = SGL(@"Edit info");
     [self addTarget:self action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
     [self addTarget:self action:@selector(highlight) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
     [self addTarget:self action:@selector(unhighlight) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
@@ -419,9 +453,9 @@ void SGLocalFilePresentEditor(UIViewController *presenter, NSString *uri) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat width = self.bounds.size.width;
-    _icon.frame = CGRectMake(kSideMargin, (kRowHeight - kIconSide) / 2, kIconSide, kIconSide);
-    CGFloat titleX = kSideMargin + kIconSide + kSideMargin;
-    _title.frame = CGRectMake(titleX, 0, MAX(0, width - titleX - kSideMargin), kRowHeight);
+    _icon.frame = SGMirrored(self, CGRectMake(kSideMargin, (kRowHeight - kIconSide) / 2, kIconSide, kIconSide));
+    CGFloat titleX = kSideMargin + kIconSide + kTitleGap;
+    _title.frame = SGMirrored(self, CGRectMake(titleX, 0, MAX(0, width - titleX - kSideMargin), kRowHeight));
 }
 
 - (void)highlight {
@@ -480,28 +514,21 @@ static void install(UIViewController *menu) {
         }
         UIView *header = table.tableHeaderView;
         BOOL headerOurs = freeSlot(header) || SGClassStartsWith(header.class, @"SG");
-        if (!headerOurs || !freeSlot(table.tableFooterView)) {
+        row = [[SGEditInfoRow alloc] initWithFrame:CGRectMake(0, 0, width, kRowHeight)];
+        row.uri = uri;
+        row.menu = menu;
+        objc_setAssociatedObject(menu, &kRowKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!headerOurs || !SGMenuFooterPlace(table, row)) {
             SGLog(@"local files: the menu's table has %@ and %@, Edit info left out",
                   header ? NSStringFromClass(header.class) : @"no header", table.tableFooterView ? NSStringFromClass(table.tableFooterView.class) : @"no footer");
             decide(menu, NO);
             return;
         }
         decide(menu, YES);
-        row = [[SGEditInfoRow alloc] initWithFrame:CGRectMake(0, 0, width, kRowHeight)];
-        row.uri = uri;
-        row.menu = menu;
-        objc_setAssociatedObject(menu, &kRowKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        table.tableFooterView = row;
-        [table invalidateIntrinsicContentSize];
-        SGLog(@"local files: Edit info offered for %@", uri);
+        SGLog(@"local files: Edit info offered");
         return;
     }
-    // Spotify replaced the footer, or the table changed width: put it back at the table's width.
-    if (table.tableFooterView != row || fabs(row.frame.size.width - width) > 0.5) {
-        row.frame = CGRectMake(0, row.frame.origin.y, width, kRowHeight);
-        table.tableFooterView = row;
-        [table invalidateIntrinsicContentSize];
-    }
+    SGMenuFooterPlace(table, row);
 }
 
 %hook _TtC24ContextMenu_InternalImpl25ContextMenuViewController

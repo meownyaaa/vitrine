@@ -1,6 +1,8 @@
 #import <objc/runtime.h>
 #import "SGRContextMenuRows.h"
 #import "Core/SGCore.h"
+#import "Settings/SGPageStyle.h"
+#import "Redesigned/Kit/SGRTokens.h"
 
 @implementation SGRSheetRow
 @end
@@ -8,6 +10,29 @@
 static NSString *const kGlyphStoreKey = @"spotifyglass.redesign.player.menuRows.glyphs";
 static const NSUInteger kStoredGlyphs = 64;
 static NSMutableDictionary<NSString *, UIImage *> *sg_glyphs;
+
+BOOL SGRContextMenuIsSystem(UIViewController *presented) {
+    id transition = presented.transitioningDelegate;
+    return transition && [NSBundle bundleForClass:[transition class]] == [NSBundle bundleForClass:UIView.class] && !SGIsAlertController(presented);
+}
+
+void SGRContextMenuShowPage(UIViewController *page) {
+    UIView *container = page.presentationController.containerView;
+    UIView *sheet = page.presentationController.presentedView;
+    container.userInteractionEnabled = YES;
+    if (!SGRReduceMotion()) {
+        // Additive, so the sheet's own layout keeps its frame. A spring with no overshoot.
+        CASpringAnimation *slide = [CASpringAnimation animationWithKeyPath:@"position.y"];
+        slide.additive = YES;
+        slide.fromValue = @(CGRectGetHeight(sheet.bounds));
+        slide.toValue = @0;
+        slide.stiffness = 250;
+        slide.damping = 32;
+        slide.duration = slide.settlingDuration;
+        [sheet.layer addAnimation:slide forKey:@"sgr.menu.page.slide"];
+    }
+    SGRAnimate(SGRMotionFade, ^{ container.alpha = 1; }, nil);
+}
 
 BOOL SGRContextMenuShows(UIView *view) {
     return !view.hidden && view.alpha > 0.01;
@@ -151,7 +176,7 @@ void SGRContextMenuStoreGlyphs(NSArray<NSArray<SGRSheetRow *> *> *groups) {
     if (changed) [defaults setObject:all forKey:kGlyphStoreKey];
 }
 
-static SGRSheetRow *readRow(UITableView *table, NSIndexPath *path, BOOL readPlay) {
+static UITableViewCell *cellAt(UITableView *table, NSIndexPath *path) {
     UITableViewCell *cell = [table cellForRowAtIndexPath:path];
     if (!cell && [table.dataSource respondsToSelector:@selector(tableView:cellForRowAtIndexPath:)]) {
         cell = [table.dataSource tableView:table cellForRowAtIndexPath:path];
@@ -164,6 +189,11 @@ static SGRSheetRow *readRow(UITableView *table, NSIndexPath *path, BOOL readPlay
         [cell setNeedsLayout];
         [cell layoutIfNeeded];
     }
+    return cell;
+}
+
+static SGRSheetRow *readRow(UITableView *table, NSIndexPath *path, BOOL readPlay) {
+    UITableViewCell *cell = cellAt(table, path);
     NSArray<UILabel *> *labels = SGRContextMenuLabels(cell);
     // Some preview rows are icon-only; their native control has a label
     // but no UILabel, and a table delegate is not their tap target.
@@ -196,6 +226,28 @@ SGRSheetRow *SGRContextMenuReadRow(UITableView *table, NSIndexPath *path) {
 
 SGRSheetRow *SGRContextMenuReadDJRow(UITableView *table, NSIndexPath *path) {
     return readRow(table, path, YES);
+}
+
+NSIndexPath *SGRContextMenuFindRow(UITableView *table, SGRSheetRow *row) {
+    if (!row.path) return nil;
+    BOOL (^same)(NSIndexPath *) = ^BOOL(NSIndexPath *path) {
+        UITableViewCell *cell = cellAt(table, path);
+        NSString *identifier = identifierIn(cell);
+        return [SGRContextMenuLabels(cell).firstObject.text isEqualToString:row.title]
+            && (identifier == row.identifier || [identifier isEqualToString:row.identifier]);
+    };
+    NSInteger sections = table.numberOfSections;
+    if (row.path.section < sections && row.path.row < [table numberOfRowsInSection:row.path.section] && same(row.path)) return row.path;
+    NSIndexPath *found = nil;
+    for (NSInteger section = 0; section < sections; section++) {
+        for (NSInteger index = 0; index < [table numberOfRowsInSection:section]; index++) {
+            NSIndexPath *path = [NSIndexPath indexPathForRow:index inSection:section];
+            if (!same(path)) continue;
+            if (found) return nil;
+            found = path;
+        }
+    }
+    return found;
 }
 
 static __weak UIView *sg_libraryCreateSource;
@@ -271,4 +323,29 @@ NSArray<SGRSheetRow *> *SGRReadLibraryCreateRows(UIView *root) {
         [rows addObject:row];
     });
     return rows;
+}
+
+#pragma mark - the song's album and artist
+
+static NSString *const kAlbumNumber = @"36", *const kArtistNumber = @"38";
+
+BOOL SGRMenuIsGoRow(NSString *identifier) {
+    return [identifier isEqualToString:kAlbumNumber] || [identifier isEqualToString:kArtistNumber];
+}
+
+UIMenu *SGRMenuGoGroup(BOOL (^has)(NSString *number), void (^picked)(NSString *number)) {
+    NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
+    void (^add)(NSString *, NSString *, NSString *) = ^(NSString *number, NSString *title, NSString *symbol) {
+        if (!has(number)) return;
+        [actions addObject:[UIAction actionWithTitle:title image:[UIImage systemImageNamed:symbol] identifier:nil
+                                             handler:^(__unused UIAction *action) { picked(number); }]];
+    };
+    add(kAlbumNumber, SGL(@"Go to Album"), @"square.stack");
+    add(kArtistNumber, SGL(@"Go to Artist"), @"music.mic");
+    if (!actions.count) return nil;
+    return [UIMenu menuWithTitle:@"" image:nil identifier:SGRMenuGoIdentifier options:UIMenuOptionsDisplayInline children:actions];
+}
+
+BOOL SGRMenuKindGoes(NSString *kind) {
+    return !kind.length || [kind isEqualToString:@"track"] || [kind isEqualToString:@"dj"];
 }

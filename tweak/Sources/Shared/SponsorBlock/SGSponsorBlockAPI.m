@@ -2,6 +2,7 @@
 // Ported from EeveeSpotify Reincarnated (GPL-3.0) and Spot-SponsorBlock-Extension.
 #import "SGSponsorBlockAPI.h"
 #import "Core/SGCore.h"
+#import "Shared/AnimatedArtwork/SGCatalogStore.h"
 #import <CommonCrypto/CommonDigest.h>
 
 @implementation SGSponsorBlockSegment
@@ -63,28 +64,6 @@ NSTimeInterval SGSponsorBlockTimeSaved(void) {
     }
 }
 
-NSString *SGSponsorBlockFormattedTimeSaved(void) {
-    NSInteger seconds = (NSInteger)llround(SGSponsorBlockTimeSaved());
-    if (seconds <= 0) return @"0 s";
-    if (seconds < 60) return [NSString stringWithFormat:@"%ld s", (long)seconds];
-    NSInteger mins = seconds / 60;
-    NSInteger secs = seconds % 60;
-    if (mins < 60) {
-        return secs > 0 ? [NSString stringWithFormat:@"%ldm %02lds", (long)mins, (long)secs]
-                        : [NSString stringWithFormat:@"%ldm", (long)mins];
-    }
-    NSInteger hours = mins / 60;
-    mins %= 60;
-    if (hours < 24) {
-        return mins > 0 ? [NSString stringWithFormat:@"%ldh %02ldm", (long)hours, (long)mins]
-                        : [NSString stringWithFormat:@"%ldh", (long)hours];
-    }
-    NSInteger days = hours / 24;
-    hours %= 24;
-    return hours > 0 ? [NSString stringWithFormat:@"%ldd %ldh", (long)days, (long)hours]
-                     : [NSString stringWithFormat:@"%ldd", (long)days];
-}
-
 void SGRecordSponsorBlockSkip(NSTimeInterval duration) {
     ensureStatsLoaded();
     @synchronized (kStatsLock) {
@@ -122,7 +101,10 @@ static NSString *validatedServerURL(NSString *url) {
     NSString *trimmed = [url stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     while ([trimmed hasSuffix:@"/"]) trimmed = [trimmed substringToIndex:trimmed.length - 1];
     NSURL *parsed = [NSURL URLWithString:trimmed];
-    if (!parsed || ![parsed.scheme.lowercaseString isEqualToString:@"https"] || !parsed.host.length) {
+    // Plain http only to this device, for a test server.
+    BOOL local = [@[@"127.0.0.1", @"localhost"] containsObject:parsed.host ?: @""];
+    BOOL secure = [parsed.scheme.lowercaseString isEqualToString:@"https"] || (local && [parsed.scheme.lowercaseString isEqualToString:@"http"]);
+    if (!secure || !parsed.host.length) {
         return nil;
     }
     return trimmed;
@@ -195,15 +177,72 @@ static NSString *nonEmptyString(id value, NSString *fallback) {
     return fallback;
 }
 
+static NSString *jsonList(NSArray<NSString *> *strings) {
+    return [NSString stringWithFormat:@"[\"%@\"]", [strings componentsJoinedByString:@"\",\""]];
+}
+
+// Segments are voted on and sent in all the time, but an old one is most often still right. The server is asked in
+// each launch that plays the episode, so this only bounds how long one not played online keeps them.
+static const NSTimeInterval kSavedLife = 30 * 24 * 3600;
+
+static NSString *keyFor(NSString *episodeID, NSArray<NSString *> *categories, NSArray<NSString *> *actionTypes) {
+    return [NSString stringWithFormat:@"%@|%@|%@|%@", SGSponsorBlockServerURL(), episodeID, [categories componentsJoinedByString:@","],
+            [actionTypes componentsJoinedByString:@","] ?: @""];
+}
+
+static NSString *savedKeyFor(NSString *episodeID, NSArray<NSString *> *categories) {
+    return [@"sponsorblock|" stringByAppendingString:keyFor(episodeID, categories, nil)];
+}
+
+static id plistOf(NSArray<SGSponsorBlockSegment *> *segments) {
+    NSMutableArray *plist = [NSMutableArray array];
+    for (SGSponsorBlockSegment *segment in segments) {
+        [plist addObject:@[@(segment.start), @(segment.end), segment.category, segment.actionType, segment.uuid]];
+    }
+    return plist;
+}
+
+// nil for a file that holds anything else.
+static NSArray<SGSponsorBlockSegment *> *segmentsIn(id plist) {
+    if (![plist isKindOfClass:NSArray.class]) return nil;
+    NSMutableArray<SGSponsorBlockSegment *> *segments = [NSMutableArray array];
+    for (NSArray *each in plist) {
+        if (![each isKindOfClass:NSArray.class] || each.count != 5) return nil;
+        for (NSUInteger i = 0; i < 5; i++) if (![each[i] isKindOfClass:i < 2 ? NSNumber.class : NSString.class]) return nil;
+        SGSponsorBlockSegment *segment = [SGSponsorBlockSegment new];
+        segment.start = [each[0] doubleValue];
+        segment.end = [each[1] doubleValue];
+        segment.category = each[2];
+        segment.actionType = each[3];
+        segment.uuid = each[4];
+        if (!isfinite(segment.start) || !isfinite(segment.end) || segment.start < 0 || segment.end <= segment.start) return nil;
+        [segments addObject:segment];
+    }
+    return segments;
+}
+
++ (void)savedSegmentsForEpisode:(NSString *)episodeID
+                     categories:(NSArray<NSString *> *)categories
+                     completion:(void (^)(NSArray<SGSponsorBlockSegment *> *segments))completion {
+    SGCatalogRead(savedKeyFor(episodeID, categories), kSavedLife, ^id(id value) { return segmentsIn(value); },
+                  ^(NSArray<SGSponsorBlockSegment *> *segments, BOOL found) { completion(segments ?: @[]); });
+}
+
++ (void)forgetCachedSegments {
+    [segmentCache() removeAllObjects];
+}
+
 + (void)fetchSegmentsForEpisode:(NSString *)episodeID
                      categories:(NSArray<NSString *> *)categories
+                    actionTypes:(NSArray<NSString *> *)actionTypes
                      completion:(void (^)(NSArray<SGSponsorBlockSegment *> *segments, NSError *error))completion {
     if (!episodeID.length || !categories.count) {
         if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil); });
         return;
     }
 
-    NSString *cacheKey = [NSString stringWithFormat:@"%@|%@", episodeID, [categories componentsJoinedByString:@","]];
+    NSString *server = SGSponsorBlockServerURL();
+    NSString *cacheKey = keyFor(episodeID, categories, actionTypes), *savedKey = actionTypes ? nil : savedKeyFor(episodeID, categories);
     NSArray<SGSponsorBlockSegment *> *cached = [segmentCache() objectForKey:cacheKey];
     if (cached) {
         if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(cached, nil); });
@@ -211,19 +250,18 @@ static NSString *nonEmptyString(id value, NSString *fallback) {
     }
 
     NSString *prefix = sha256HexPrefix(episodeID, 4);
-    NSMutableArray<NSString *> *quoted = [NSMutableArray arrayWithCapacity:categories.count];
-    for (NSString *cat in categories) {
-        [quoted addObject:[NSString stringWithFormat:@"\"%@\"", cat]];
-    }
-    NSString *catsJSON = [NSString stringWithFormat:@"[%@]", [quoted componentsJoinedByString:@","]];
-
-    NSURLComponents *components = [NSURLComponents componentsWithString:SGSponsorBlockServerURL()];
+    NSURLComponents *components = [NSURLComponents componentsWithString:server];
     if (!components) components = [NSURLComponents componentsWithString:@"https://sponsor.ajay.app"];
-    components.path = [NSString stringWithFormat:@"/api/skipSegments/%@", prefix];
-    components.queryItems = @[
+    // A custom server's own path stays in front, and one saved with its /api is not asked for /api twice.
+    NSString *base = components.path;
+    if ([base hasSuffix:@"/api"]) base = [base substringToIndex:base.length - 4];
+    components.path = [base stringByAppendingFormat:@"/api/skipSegments/%@", prefix];
+    NSMutableArray<NSURLQueryItem *> *query = [@[
         [NSURLQueryItem queryItemWithName:@"service" value:@"Spotify"],
-        [NSURLQueryItem queryItemWithName:@"categories" value:catsJSON],
-    ];
+        [NSURLQueryItem queryItemWithName:@"categories" value:jsonList(categories)],
+    ] mutableCopy];
+    if (actionTypes) [query addObject:[NSURLQueryItem queryItemWithName:@"actionTypes" value:jsonList(actionTypes)]];
+    components.queryItems = query;
 
     NSURL *url = components.URL;
     if (!url) {
@@ -252,6 +290,7 @@ static NSString *nonEmptyString(id value, NSString *fallback) {
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
         if (http.statusCode == 404) {
             [segmentCache() setObject:@[] forKey:cacheKey];
+            if (savedKey) SGCatalogSave(savedKey, nil);
             if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil); });
             return;
         }
@@ -287,13 +326,14 @@ static NSString *nonEmptyString(id value, NSString *fallback) {
 
                 double start = MAX(0.0, [pair[0] doubleValue]);
                 double end = [pair[1] doubleValue];
-                if (!isfinite(start) || !isfinite(end) || end <= start) continue;
 
                 NSString *category = [[nonEmptyString(s[@"category"], @"sponsor") lowercaseString]
                     stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 if ([category isEqualToString:@"exclusive"]) category = @"exclusive_access";
                 NSString *actionType = [[nonEmptyString(s[@"actionType"], @"skip") lowercaseString]
                     stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                BOOL whole = [actionTypes containsObject:@"full"] && [actionType isEqualToString:@"full"] && start == 0 && end == 0;
+                if (!isfinite(start) || !isfinite(end) || (end <= start && !whole)) continue;
                 NSString *uuid = nonEmptyString(s[@"UUID"], nonEmptyString(s[@"uuid"], [[NSUUID UUID] UUIDString]));
 
                 SGSponsorBlockSegment *segment = [SGSponsorBlockSegment new];
@@ -318,6 +358,7 @@ static NSString *nonEmptyString(id value, NSString *fallback) {
 
         NSArray<SGSponsorBlockSegment *> *immutable = [segments copy];
         [segmentCache() setObject:immutable forKey:cacheKey];
+        if (savedKey) SGCatalogSave(savedKey, immutable.count ? plistOf(immutable) : nil);
         if (completion) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(immutable, nil);

@@ -1,6 +1,6 @@
 // Search redesign: the page typed into. Spotify lists up to five suggestions there, a row each, over the results. Here the
 // first that goes on from the text typed completes it in the field, in gray after the caret, with an arrow that takes it;
-// the others are one row of pills, so the results start a finger's width under the field. Off with the switch (read at
+// the others are one row of glass pills, so the results start a finger's width under the field. Off with the switch (read at
 // launch).
 //
 // Tree (9.1.78, recorded 2026-12-21): a suggestion's row is an Element_List.CollectionViewCell {402, 42} holding a
@@ -15,6 +15,7 @@
 // Threading: main thread only.
 #import "Core/SGCore.h"
 #import "Core/SGLanguage.h"
+#import "Shared/Lyrics/KaraokeLines.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Settings/SGModPage.h"
 #import "Search.h"
@@ -23,7 +24,7 @@ static const CGFloat kPillHeight = 34, kPillsHeight = 50;
 static const CGFloat kArrowSide = 24, kArrowGap = 8;
 static const CGFloat kLeastRoom = 24;   // a completion with less room than this is not shown
 
-static char kNaturalKey, kGhostKey, kRowKey;
+static char kNaturalKey, kGhostKey, kRowKey, kPillGlassKey;
 static __weak UICollectionView *sg_list;
 static __weak UITextView *sg_field;
 static NSArray<NSString *> *sg_suggestions;
@@ -82,11 +83,12 @@ static SGRSearchGhost *ghostOf(UITextView *field) {
 static NSString *placeGhost(UITextView *field) {
     if (!field) return nil;
     NSString *typed = field.text ?: @"";
-    // shortcut: left to right only, upgrade when a right-to-left user asks for it.
+    // shortcut: left to right only, the app and the text both; upgrade when a right-to-left user asks for it.
     // The suggestions are the page's: with its list gone they are an old search's.
     BOOL shown = field.isFirstResponder && !field.markedTextRange && sg_list.window &&
         field.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight;
     NSString *whole = shown ? completionOf(typed) : nil;
+    if (whole && SGKaraokeReadsRightToLeft(whole)) whole = nil;
     SGRSearchGhost *ghost = objc_getAssociatedObject(field, &kGhostKey);
     if (!whole) {
         if (!ghost.rest) return nil;
@@ -170,6 +172,11 @@ static NSAttributedString *pillTitle(NSString *text, NSString *typed) {
     return title;
 }
 
+// The glass takes no touches, so a pill held down is lit by the Kit's film.
+static void glassPill(UIButton *pill) {
+    SGRGlassCapsuleInside(pill, &kPillGlassKey, pill.bounds.size, pill.highlighted);
+}
+
 - (void)showTitles:(NSArray<NSString *> *)titles typed:(NSString *)typed {
     BOOL same = [titles isEqualToArray:_titles];
     if (same && [typed isEqualToString:_typed]) return;
@@ -181,14 +188,14 @@ static NSAttributedString *pillTitle(NSString *text, NSString *typed) {
         [pills removeLastObject];
     }
     while (pills.count < titles.count) {
-        UIButtonConfiguration *look = UIButtonConfiguration.filledButtonConfiguration;
-        look.baseBackgroundColor = SGRSolidGlassFill();
-        look.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        // No fill of its own: -layoutSubviews lays the glass behind the title.
+        UIButtonConfiguration *look = UIButtonConfiguration.plainButtonConfiguration;
         look.contentInsets = NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
         look.titleLineBreakMode = NSLineBreakByTruncatingTail;
         UIButton *pill = [UIButton buttonWithConfiguration:look primaryAction:[UIAction actionWithHandler:^(UIAction *action) {
             openSuggestion(((UIButton *)action.sender).configuration.attributedTitle.string);
         }]];
+        pill.configurationUpdateHandler = ^(UIButton *button) { glassPill(button); };
         [self addSubview:pill];
         [pills addObject:pill];
     }
@@ -208,17 +215,27 @@ static NSAttributedString *pillTitle(NSString *text, NSString *typed) {
     [super layoutSubviews];
     // A scroll view lays out on every step of its scroll.
     if (CGSizeEqualToSize(_placedIn, self.bounds.size)) return;
+    BOOL newTitles = CGSizeEqualToSize(_placedIn, CGSizeZero);
     _placedIn = self.bounds.size;
     CGFloat x = 0, y = round((self.bounds.size.height - kPillHeight) / 2);
     BOOL rightToLeft = self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    CGFloat room = self.bounds.size.width - 2 * SGRSideMargin;
     for (UIButton *pill in rightToLeft ? _pills.reverseObjectEnumerator.allObjects : _pills) {
-        CGFloat wide = MIN(ceil([pill sizeThatFits:CGSizeMake(CGFLOAT_MAX, kPillHeight)].width), self.bounds.size.width - 2 * SGRSideMargin);
+        CGFloat wide = MIN(ceil([pill sizeThatFits:CGSizeMake(CGFLOAT_MAX, kPillHeight)].width), room);
         CGRect frame = CGRectMake(x, y, wide, kPillHeight);
         if (!CGRectEqualToRect(pill.frame, frame)) pill.frame = frame;
+        glassPill(pill);
         x += wide + SGRGrid;
     }
     CGSize size = CGSizeMake(MAX(0, x - SGRGrid), self.bounds.size.height);
+    // The first suggestion is at the right end then, and UIKit does not start a scroll view there.
+    CGFloat spare = rightToLeft ? MAX(0, room - size.width) : 0;
+    if (spare > 0) {
+        for (UIButton *pill in _pills) pill.frame = CGRectOffset(pill.frame, spare, 0);
+        size.width = room;
+    }
     if (!CGSizeEqualToSize(self.contentSize, size)) self.contentSize = size;
+    if (rightToLeft && newTitles) self.contentOffset = CGPointMake(size.width - room - self.contentInset.left, 0);
 }
 
 @end
@@ -322,8 +339,9 @@ static void refreshSoon(void) {
 }
 
 - (void)layoutSubviews {
-    %orig;
-    if (objc_getAssociatedObject(self, &kNaturalKey)) fold((UICollectionViewCell *)self);
+    BOOL folded = objc_getAssociatedObject(self, &kNaturalKey) != nil;
+    if (!folded || !SGRContentHeld((UICollectionViewCell *)self)) %orig;
+    if (folded) fold((UICollectionViewCell *)self);
 }
 
 - (void)prepareForReuse {

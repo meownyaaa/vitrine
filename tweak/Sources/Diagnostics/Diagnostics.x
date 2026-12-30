@@ -3,6 +3,9 @@
 // the background or the full player appears.
 #import "Core/SGCore.h"
 #import "Diagnostics.h"
+#import <AVFoundation/AVFoundation.h>
+#import <dlfcn.h>
+#import <objc/message.h>
 #import <sys/socket.h>
 #import <ifaddrs.h>
 #import <arpa/inet.h>
@@ -124,17 +127,134 @@ void SGDumpScreen(NSString *reason) {
     SGLogLong([@"screen dump " stringByAppendingString:reason], SGScreenTree());
 }
 
+// UIKit's node under a recognizer, new in iOS 27, which its own log names only as <private>.
+static id gestureNode(UIGestureRecognizer *recognizer) {
+    static Ivar ivar;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ivar = class_getInstanceVariable(UIGestureRecognizer.class, "_node"); });
+    return ivar ? object_getIvar(recognizer, ivar) : nil;
+}
+
+// The number a node goes by in the relations of the others: "node: GestureNode<()> <0x104039e00 48> {".
+static NSString *nodeNumber(NSString *node) {
+    NSRange found = [node rangeOfString:@"(?<=node: GestureNode<\\(\\)> <0x)[0-9a-f]+ [0-9]+" options:NSRegularExpressionSearch];
+    return found.length ? [[node substringWithRange:found] componentsSeparatedByString:@" "].lastObject : nil;
+}
+
+// The node's relations to others, by their numbers. Nothing else of its description: its tag is the recognizer's name, which
+// can be anyone's text.
+static NSString *nodeRelations(NSString *node) {
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *each in [node componentsSeparatedByString:@"\n"]) {
+        NSString *line = [each stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([line rangeOfString:@"^(can|cannot|should|must)[a-z ()]*: \\[[0-9, ]+\\]$" options:NSRegularExpressionSearch].length) [kept addObject:line];
+    }
+    return [kept componentsJoinedByString:@"; "];
+}
+
+// The gesture recognizers that are not at rest, by class: a finger that lifted should leave none, and one that stays can hold
+// back every tap. `state` says Possible for one at rest and for one that waits, so the phase of its node is asked too, 0 at
+// rest. A view is given by its class alone, since a label's description is its text.
+static void logRecognizers(NSString *when) {
+    SEL phaseOf = NSSelectorFromString(@"phase");
+    __block BOOL menu = NO;
+    NSMutableArray<NSString *> *busy = [NSMutableArray array];
+    NSMutableArray<UIGestureRecognizer *> *rest = [NSMutableArray array];
+    NSMutableSet<NSString *> *related = [NSMutableSet set];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) SGForEachView(window, ^(UIView *view) {
+            if (SGClassNamed(view.class, @"_UIContextMenuContainerView")) menu = YES;
+            for (UIGestureRecognizer *recognizer in view.gestureRecognizers) {
+                id node = gestureNode(recognizer);
+                NSInteger phase = [node respondsToSelector:phaseOf] ? ((NSInteger (*)(id, SEL))objc_msgSend)(node, phaseOf) : 0;
+                if (!phase && recognizer.state == UIGestureRecognizerStatePossible && !recognizer.numberOfTouches) {
+                    [rest addObject:recognizer];
+                    continue;
+                }
+                NSString *text = [node description], *relations = nodeRelations(text);
+                for (NSString *number in [relations componentsSeparatedByCharactersInSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet])
+                    if (number.length) [related addObject:number];
+                [busy addObject:[NSString stringWithFormat:@"%@ on %@ in %@: state %ld, phase %ld, %lu touches, enabled %d, node %@ %@", recognizer.class,
+                                 view.class, window.class, (long)recognizer.state, (long)phase, (unsigned long)recognizer.numberOfTouches,
+                                 recognizer.enabled, nodeNumber(text), relations]];
+            }
+        });
+    }
+    SGLog(@"gestures %@: %lu not at rest, a system menu is %@", when, (unsigned long)busy.count, menu ? @"open" : @"not open");
+    for (NSString *line in busy) SGLog(@"gestures %@: %@", when, line);
+    if (!related.count) return;
+    for (UIGestureRecognizer *recognizer in rest) {
+        NSString *number = nodeNumber([gestureNode(recognizer) description]);
+        if (number && [related containsObject:number]) SGLog(@"gestures %@: node %@ is %@ on %@, at rest", when, number, recognizer.class, recognizer.view.class);
+    }
+}
+
+// What iOS says of each change of the volume, to learn whether a press of a hardware button can be told from a change of the
+// route: the public outputVolume looks the same after both. The notification is MediaExperience's own, and its keys are those
+// of iOS 27. Of the route only the port's type, since its name is what the owner called the device.
+static const NSUInteger kVolumeLines = 40;   // of each kind, for a launch
+
+static void watchVolume(void) {
+    // Both notifications come on threads of iOS's, so everything here is kept on one queue.
+    dispatch_queue_t queue = dispatch_queue_create("spotifyglass.volume-log", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_UTILITY, 0));
+    __block NSUInteger volumes = 0, routes = 0;
+    __block NSNumber *routeReason = nil;
+    __block CFTimeInterval routeTime = 0;
+    dispatch_async(queue, ^{
+        void *framework = dlopen("/System/Library/PrivateFrameworks/MediaExperience.framework/MediaExperience", RTLD_LAZY);
+        void *name = framework ? dlsym(framework, "AVSystemController_SystemVolumeDidChangeNotification") : NULL;
+        if (!name) {
+            SGLog(@"volume: observer_unavailable, no such notification on this iOS");
+            return;
+        }
+        NSString *changed = *(__unsafe_unretained NSString **)name;
+        [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            CFTimeInterval now = CACurrentMediaTime();
+            NSNumber *reason = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+            dispatch_async(queue, ^{
+                routeReason = reason;
+                routeTime = now;
+                if (++routes <= kVolumeLines) SGLog(@"volume: route change %lu, reason %@", (unsigned long)routes, reason);
+            });
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:changed object:nil queue:nil usingBlock:^(NSNotification *note) {
+            CFTimeInterval now = CACurrentMediaTime();
+            NSDictionary *info = note.userInfo;
+            dispatch_async(queue, ^{
+                if (++volumes > kVolumeLines) return;
+                NSString *reason = info[@"Reason"];
+                NSArray *ports = [AVAudioSession.sharedInstance.currentRoute.outputs valueForKey:@"portType"];
+                NSString *route = routeReason ? [NSString stringWithFormat:@"last route change %.0f ms before, reason %@", (now - routeTime) * 1000, routeReason] : @"no route change yet";
+                SGLog(@"volume: change %lu, reason %@, explicit %d, category %@, volume %@, sequence %@, to %@; %@", (unsigned long)volumes, reason,
+                      [reason isEqual:@"ExplicitVolumeChange"], info[@"AudioCategory"], info[@"Volume"], info[@"SequenceNumber"], [ports componentsJoinedByString:@"+"], route);
+            });
+        }];
+        // iOS sends it only to an app that asked, one name a call, as MPVolumeView does. The simulator has nothing to ask.
+        id controller = ((id (*)(id, SEL))objc_msgSend)(NSClassFromString(@"AVSystemController"), NSSelectorFromString(@"sharedAVSystemController"));
+        SEL set = NSSelectorFromString(@"setAttribute:forKey:error:");
+        void *key = dlsym(framework, "AVSystemController_SubscribeToNotificationsAttribute");
+        BOOL asked = key && [controller respondsToSelector:set] &&
+            ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(controller, set, @[changed], *(__unsafe_unretained NSString **)key, NULL);
+        SGLog(@"volume: observing %@, %@", changed, asked ? @"iOS sends it" : @"observer_unavailable, iOS does not send it here");
+    });
+}
+
 BOOL SGRunOnMain(NSTimeInterval timeout, dispatch_block_t block) {
     if (NSThread.isMainThread) {
         block();
         return YES;
     }
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // A block that has not begun when the time is up never runs: its caller was told it did not.
+    dispatch_block_t work = dispatch_block_create(0, ^{
         block();
         dispatch_semaphore_signal(done);
     });
-    return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) == 0;
+    dispatch_async(dispatch_get_main_queue(), work);
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) == 0) return YES;
+    dispatch_block_cancel(work);
+    return NO;
 }
 
 // The server: GET /tree (or any path that is not a driver command) answers with the current screen's
@@ -354,6 +474,14 @@ static void startTreeServer(void) {
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
             SGDumpScreen(@"on background");
         }];
+        // UIKit posts both on main.
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            logRecognizers(@"as the app leaves");
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            logRecognizers(@"as the app comes back");
+        }];
+        watchVolume();
         startTreeServer();
         SGLog(@"debug build: backgrounding the app dumps the visible screen's view tree");
     }

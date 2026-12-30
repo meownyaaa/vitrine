@@ -8,6 +8,11 @@ void SGSetLiveActivityEnabled(BOOL on) {
     NSLog(@"[harness] the Live Activity is switched %@", on ? @"on" : @"off");
 }
 
+// "-off YES" at the launch: Live Activities are switched off for Spotify in iOS Settings.
+BOOL SGLiveActivityOffInSettings(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"off"];
+}
+
 NSArray<NSString *> *SGSleepTimerFadeNames(void) {
     return @[@"Off", @"10 s", @"30 s", @"1 minute", @"2 minutes"];
 }
@@ -15,8 +20,3 @@ NSArray<NSString *> *SGSleepTimerFadeNames(void) {
 NSInteger SGSleepTimerFadeChoice(void) {
     return SGInt(SGKeySleepTimerFade, 1);
 }
-
-// Redesigned/Pages/ModPageBar.x, the bar below iOS 26 over a page of the mod's on Spotify's stack: none here.
-void SGDressPageBar(UIViewController *page) {}
-void SGUndressPageBar(UIViewController *page) {}
-void SGPlacePageBar(UIViewController *page) {}

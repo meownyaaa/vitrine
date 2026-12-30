@@ -41,7 +41,9 @@ static NSArray<NSString *> *contentMarkers(void) {
                     @"FolderRenameViewController",
                     @"Jam_MessagingSheetImpl",
                     @"SongDNA_ContributorSheetPageImpl",
+                    @"SongDNAPages_ContributorSheetPageImpl",
                     @"AccountSwitching_AccountPickerImpl",
+                    @"AccountSwitching_AccountPickerPageImpl",
                     @"Settings_ConfirmationDialogPageImpl",
                     @"PlaylistCollaboration_PlaylistEditorsPickerPageImpl",
                     @"MusicVideos_VideoConnectSheetImpl",
@@ -81,6 +83,7 @@ static NSArray<NSString *> *contentMarkers(void) {
                     @"Transcript_TranscriptSelectionImpl",
                     @"AllBoarding_AllBoardingPlatformImpl",
                     @"SocialListeningPartnerIntegrations_UIImpl",
+                    @"JamPartnerIntegrations_UIImpl",
                     @"ClientMessagingPlatformBottomSheetPageViewController",
                     @"SongDNA_MapKit",
                     @"Connect_DevicePickerPageImpl",
@@ -652,8 +655,8 @@ static void loaderChrome(UIViewController *loader) {
     UIView *pane = loader.viewIfLoaded;
     if (!pane || pane.bounds.size.width < 300 || !isPageSheet(loader) || !loaderIsRate(loader)) return;
     if (openedFromProfile(loader)) return;
-    // The whole app is presented as a page sheet too, and a page sheet is never as tall as the screen.
-    if (pane.bounds.size.height >= UIScreen.mainScreen.bounds.size.height - 1) return;
+    // The whole app is presented as a page sheet too, and a page sheet is never as tall as the window.
+    if (!pane.window || pane.bounds.size.height >= pane.window.bounds.size.height - 1) return;
     if (pane.layer.mask) pane.layer.mask = nil;
     SGRGlassSheetView(pane);
 }

@@ -14,7 +14,7 @@
 // Scrubbing: the position slider is NowPlaying_ECMKit.ProgressBar.Slider, a UISlider
 // (id=SPTNowPlayingSliderV2, :216) that overrides UIControl's begin, continue and endTracking
 // (objc-methods.txt:83559); a tap when it is taken, a tick at every tenth of the song it passes, a firmer one at
-// either end, a soft one when it lets go.
+// either end, a light one at a mark (a chorus), a soft one when it lets go.
 //
 // Cover swipes: the player's covers are a list of pages scrolled sideways (AccessibleCollectionView,
 // :28) and so are the bar's titles (NowPlaying_BarImpl.InformationCollectionView, home/01.txt:1104);
@@ -123,57 +123,74 @@ static void controlActed(UIControl *control, ControlKind kind, BOOL wasPaused) {
 
 #pragma mark - scrubbing
 
-static int sg_scrubTenth;
-static BOOL sg_scrubAtEdge;
-static NSUInteger sg_scrubTicks;
+static NSArray<NSNumber *> *sg_scrubMarks;
+static SGScrub sg_songScrub;   // Spotify's own bar
 
 static float positionOf(UISlider *slider) {
     float span = slider.maximumValue - slider.minimumValue;
     return span > 0 ? (slider.value - slider.minimumValue) / span : 0;
 }
 
-static BOOL atEdge(float position) {
-    return position <= kScrubEdge || position >= 1 - kScrubEdge;
+static BOOL within(float edge, float position) {
+    return position <= edge || position >= 1 - edge;
 }
 
-static void scrubBegan(UISlider *slider) {
-    float position = positionOf(slider);
-    sg_scrubTenth = (int)floor(MIN(position, 0.9999f) * 10);
-    sg_scrubAtEdge = atEdge(position);
-    sg_scrubTicks = 0;
+void SGScrubSetMarks(NSArray<NSNumber *> *marks) {
+    sg_scrubMarks = [marks copy];
+}
+
+BOOL SGScrubPassedMark(float *at, float to) {
+    BOOL passed = NO;
+    for (NSNumber *mark in sg_scrubMarks) {
+        if (fabsf(to - mark.floatValue) < kScrubHysteresis) return NO;
+        if ((*at < mark.floatValue) != (to < mark.floatValue)) passed = YES;
+    }
+    *at = to;
+    return passed;
+}
+
+void SGScrubBegan(SGScrub *scrub, float position, BOOL song) {
+    *scrub = (SGScrub){.tenth = (int)floor(MIN(position, 0.9999f) * 10), .at = position, .atEdge = within(kScrubEdge, position), .song = song};
     SGPlayFeedback(SGFeedbackGrab);
     SGPrepareFeedback(SGFeedbackDetent);
 }
 
-static void scrubMoved(UISlider *slider) {
-    float position = positionOf(slider);
-    BOOL edge = atEdge(position);
-    if (edge) {
-        if (!sg_scrubAtEdge) SGPlayFeedback(SGFeedbackEdge);
-        sg_scrubAtEdge = YES;
-        sg_scrubTenth = (int)floor(MIN(position, 0.9999f) * 10);
+void SGScrubMoved(SGScrub *scrub, float position) {
+    BOOL passes = scrub->song && SGScrubPassedMark(&scrub->at, position);
+    // Left again only a little further in, so a finger resting where the end begins plays it once.
+    if (within(scrub->atEdge ? kScrubEdge + kScrubHysteresis : kScrubEdge, position)) {
+        if (!scrub->atEdge) SGPlayFeedback(!scrub->song && position > 0.5f ? SGFeedbackFull : SGFeedbackEdge);
+        scrub->atEdge = YES;
+        scrub->tenth = (int)floor(MIN(position, 0.9999f) * 10);
         return;
     }
-    sg_scrubAtEdge = NO;
+    scrub->atEdge = NO;
     int tenth = (int)floor(position * 10);
-    if (tenth == sg_scrubTenth) return;
-    float boundary = (tenth > sg_scrubTenth ? tenth : sg_scrubTenth) / 10.0f;
+    if (passes) {
+        // In place of the tick of a tenth just beside it.
+        scrub->tenth = tenth;
+        scrub->ticks++;
+        SGPlayFeedback(SGFeedbackMark);
+        return;
+    }
+    if (tenth == scrub->tenth) return;
+    float boundary = (tenth > scrub->tenth ? tenth : scrub->tenth) / 10.0f;
     if (fabsf(position - boundary) < kScrubHysteresis) return;
-    sg_scrubTenth = tenth;
-    sg_scrubTicks++;
+    scrub->tenth = tenth;
+    scrub->ticks++;
     SGPlayFeedback(SGFeedbackDetent);
 }
 
 %hook _TtCO17NowPlaying_ECMKit11ProgressBar6Slider
 - (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     BOOL tracking = %orig;
-    if (tracking && SGEnabled(SGKeyControlHaptics)) scrubBegan((UISlider *)self);
+    if (tracking && SGEnabled(SGKeyControlHaptics)) SGScrubBegan(&sg_songScrub, positionOf((UISlider *)self), YES);
     return tracking;
 }
 
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     BOOL tracking = %orig;
-    if (SGEnabled(SGKeyControlHaptics)) scrubMoved((UISlider *)self);
+    if (SGEnabled(SGKeyControlHaptics)) SGScrubMoved(&sg_songScrub, positionOf((UISlider *)self));
     return tracking;
 }
 
@@ -182,7 +199,7 @@ static void scrubMoved(UISlider *slider) {
     if (!SGEnabled(SGKeyControlHaptics)) return;
     SGPlayFeedback(SGFeedbackRelease);
     static NSUInteger logged;
-    if (logged++ < 3) SGLog(@"redesign haptics: scrubbed to %.2f of the song, %lu ticks", positionOf((UISlider *)self), (unsigned long)sg_scrubTicks);
+    if (logged++ < 3) SGLog(@"redesign haptics: scrubbed to %.2f of the song, %lu ticks", positionOf((UISlider *)self), (unsigned long)sg_songScrub.ticks);
 }
 %end
 
@@ -230,6 +247,7 @@ static void gesturePerformed(SGGestureAction action) {
         case SGGesturePreviousTrack: SGPlayFeedback(SGFeedbackSkip); break;
         case SGGestureShuffle:
         case SGGestureRepeat: SGPlayFeedback(SGFeedbackToggle); break;
+        case SGGestureLike: SGPlayFeedback(SGFeedbackAdd); break;
     }
 }
 
